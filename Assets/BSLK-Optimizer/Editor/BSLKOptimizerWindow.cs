@@ -169,8 +169,9 @@ namespace BSLK.Optimizer
             BeginCard("1. Аватар", Orange);
             GameObject selected = (GameObject)EditorGUILayout.ObjectField("Исходный аватар", avatar, typeof(GameObject), true);
             if (selected != avatar) { avatar = selected; physBones = null; stripColliders.Clear(); }
-            GUILayout.Label("В сцене включите нужную одежду и выключите остальное. Плагин создаст отдельную копию «[" + BSLKClubOptimizer.Suffix +
-                "]» и отдельные ассеты; исходник и его файлы не меняются.", small);
+            GUILayout.Label("В сцене включите нужную одежду и выключите остальное.", small);
+            EditorGUILayout.HelpBox("Аватар будет скопирован в отдельную папку " + BSLKClubOptimizer.OutputRoot + "/<имя аватара>. " +
+                "Все изменения делаются только в копии «[" + BSLKClubOptimizer.Suffix + "]» и её собственных файлах: меши, материалы, текстуры и анимации основного аватара не затрагиваются.", MessageType.Info);
             EndCard();
 
             BeginCard("2. Что сделать", Blue);
@@ -232,15 +233,23 @@ namespace BSLK.Optimizer
 
             if (lastResult != null)
             {
-                BeginCard("Сравнение в сцене", Blue);
+                BeginCard("Показ в сцене", Blue);
                 EditorGUILayout.BeginHorizontal();
                 if (GUILayout.Button("Показать исходник", GUILayout.Height(26))) ShowComparison(false);
                 if (GUILayout.Button("Показать " + BSLKClubOptimizer.Suffix, GUILayout.Height(26))) ShowComparison(true);
                 EditorGUILayout.EndHorizontal();
-                if (GUILayout.Button("Открыть сравнение рядом", GUILayout.Height(26))) BSLKCompareWindow.Open(lastSource, lastResult);
                 GUILayout.Label("Кнопки только переключают видимость в сцене; действие отменяется через Undo. Отчёт и лимиты — на вкладке «Лимиты».", small);
                 EndCard();
             }
+
+            BeginCard("Кэш аватаров", Blue);
+            bool hasCache = AssetDatabase.IsValidFolder(BSLKClubOptimizer.OutputRoot);
+            GUILayout.Label(hasCache
+                ? "Клубные копии и их файлы хранятся в " + BSLKClubOptimizer.OutputRoot + ". Очистка удаляет только эту папку и клубные копии в открытых сценах; исходные аватары не трогаются."
+                : "Кэш пуст: папки " + BSLKClubOptimizer.OutputRoot + " нет.", small);
+            using (new EditorGUI.DisabledScope(!hasCache || EditorApplication.isPlayingOrWillChangePlaymode))
+                if (GUILayout.Button("Очистить кэш аватаров", GUILayout.Height(26))) EditorApplication.delayCall += ClearCache;
+            EndCard();
         }
 
         private void LimitsTab()
@@ -803,147 +812,138 @@ namespace BSLK.Optimizer
             }
         }
 
-    }
+        // ---- Avatar cache
 
-    // Source and club copy side by side with one shared orbit camera. Both are rendered from
-    // temporary clones inside preview scenes, so the scene objects themselves are not touched.
-    public class BSLKCompareWindow : EditorWindow
-    {
-        [SerializeField] private GameObject left, right;
-        private PreviewRenderUtility leftPreview, rightPreview;
-        private GameObject leftClone, rightClone;
-        private Vector2 orbit = new Vector2(180, 5);
-        private Vector3 pivot;
-        private float distance = 3, size = 1;
-        private Transform head;
-
-        [MenuItem("BSLK-Optimizer/Сравнение исходника и копии")]
-        private static void OpenEmpty() { Open(null, null); }
-
-        internal static void Open(GameObject source, GameObject club)
+        private static bool IsGenerated(string path)
         {
-            var window = GetWindow<BSLKCompareWindow>("BSLK • Сравнение");
-            window.minSize = new Vector2(640, 420);
-            window.left = source;
-            window.right = club;
-            window.Setup();
+            return !string.IsNullOrEmpty(path) && path.StartsWith(BSLKClubOptimizer.OutputRoot + "/", StringComparison.Ordinal);
         }
 
-        private void OnEnable() { if (left != null || right != null) Setup(); }
-        private void OnDisable() { Cleanup(); }
-
-        private void Cleanup()
+        private static bool ReferencesGenerated(Object target)
         {
-            if (leftPreview != null) leftPreview.Cleanup();
-            if (rightPreview != null) rightPreview.Cleanup();
-            leftPreview = rightPreview = null;
-            if (leftClone != null) DestroyImmediate(leftClone);
-            if (rightClone != null) DestroyImmediate(rightClone);
-        }
-
-        private void Setup()
-        {
-            Cleanup();
-            leftPreview = MakePreview(left, out leftClone);
-            rightPreview = MakePreview(right, out rightClone);
-            GameObject reference = leftClone != null ? leftClone : rightClone;
-            Bounds bounds = new Bounds(Vector3.zero, Vector3.one);
-            if (reference != null)
+            using (var serialized = new SerializedObject(target))
             {
-                Renderer[] renderers = reference.GetComponentsInChildren<Renderer>();
-                if (renderers.Length > 0)
-                {
-                    bounds = renderers[0].bounds;
-                    foreach (Renderer renderer in renderers) bounds.Encapsulate(renderer.bounds);
-                }
-                Animator animator = reference.GetComponent<Animator>();
-                head = animator != null && animator.isHuman ? animator.GetBoneTransform(HumanBodyBones.Head) : null;
+                SerializedProperty property = serialized.GetIterator();
+                while (property.Next(true))
+                    if (property.propertyType == SerializedPropertyType.ObjectReference && property.objectReferenceValue != null &&
+                        IsGenerated(AssetDatabase.GetAssetPath(property.objectReferenceValue))) return true;
             }
-            size = Mathf.Max(0.1f, bounds.size.magnitude);
-            // Fit the whole bounds into the 30° view with some margin.
-            View(bounds.center, size * 2.2f, 180);
+            return false;
         }
 
-        private static PreviewRenderUtility MakePreview(GameObject source, out GameObject clone)
+        // Club instances (prefabs from the cache) are collected for removal; any other scene object
+        // that still points into the cache would break, so it is reported instead.
+        private static void ScanForCache(Transform transform, List<GameObject> clubs, List<string> blockers)
         {
-            clone = null;
-            var preview = new PreviewRenderUtility();
-            preview.camera.fieldOfView = 30;
-            preview.camera.nearClipPlane = 0.01f;
-            preview.camera.farClipPlane = 1000;
-            preview.camera.clearFlags = CameraClearFlags.SolidColor;
-            preview.camera.backgroundColor = new Color32(40, 42, 48, 255);
-            preview.lights[0].intensity = 1.1f;
-            preview.lights[0].transform.rotation = Quaternion.Euler(30, 150, 0);
-            preview.lights[1].intensity = 0.6f;
-            preview.ambientColor = new Color(0.35f, 0.35f, 0.38f);
-            if (source == null) return preview;
-            clone = Instantiate(source);
-            clone.hideFlags = HideFlags.HideAndDontSave;
-            clone.transform.SetPositionAndRotation(source.transform.position, source.transform.rotation);
-            clone.SetActive(true);
-            preview.AddSingleGO(clone);
-            return preview;
+            GameObject gameObject = transform.gameObject;
+            if (PrefabUtility.IsOutermostPrefabInstanceRoot(gameObject) && IsGenerated(PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(gameObject)))
+            {
+                clubs.Add(gameObject);
+                return;
+            }
+            foreach (Component component in gameObject.GetComponents<Component>())
+                if (component != null && !(component is Transform) && ReferencesGenerated(component))
+                    blockers.Add(ObjectPath(component) + " (" + component.GetType().Name + ")");
+            foreach (Transform child in transform) ScanForCache(child, clubs, blockers);
         }
 
-        private void View(Vector3 center, float newDistance, float yaw)
+        // Deletes only what the plugin generated: the whole output folder and the club copies made from it.
+        // Source avatars never live there; anything outside that still uses the cache stops the clean-up.
+        private void ClearCache()
         {
-            pivot = center;
-            distance = newDistance;
-            orbit = new Vector2(yaw, 5);
+            string root = BSLKClubOptimizer.OutputRoot;
+            if (EditorApplication.isPlayingOrWillChangePlaymode || !AssetDatabase.IsValidFolder(root)) return;
+            string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string assets = Path.GetFullPath(Application.dataPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!fullRoot.StartsWith(assets, StringComparison.OrdinalIgnoreCase) || Path.GetFileName(fullRoot) != Path.GetFileName(root))
+            {
+                EditorUtility.DisplayDialog("BSLK Optimizer", "Папка кэша находится вне Assets: " + fullRoot + ". Очистка отменена.", "OK");
+                return;
+            }
+
+            var clubs = new List<GameObject>();
+            var blockers = new List<string>();
+            var openScenes = new HashSet<string>();
+            for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+            {
+                var scene = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded) continue;
+                if (!string.IsNullOrEmpty(scene.path)) openScenes.Add(scene.path);
+                foreach (GameObject sceneRoot in scene.GetRootGameObjects()) ScanForCache(sceneRoot.transform, clubs, blockers);
+            }
+
+            // Project files outside the cache that depend on it (prefab variants, materials, controllers...).
+            var closedScenes = new List<string>();
+            string[] kinds = { ".prefab", ".unity", ".mat", ".asset", ".controller", ".overrideController", ".anim", ".playable", ".mask" };
+            string[] candidates = AssetDatabase.GetAllAssetPaths()
+                .Where(p => p.StartsWith("Assets/", StringComparison.Ordinal) && !IsGenerated(p) && kinds.Contains(Path.GetExtension(p)) && !openScenes.Contains(p))
+                .ToArray();
+            try
+            {
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    if (i % 50 == 0 && EditorUtility.DisplayCancelableProgressBar("BSLK Optimizer", "Проверка ссылок на кэш: " + candidates[i], (float)i / candidates.Length)) return;
+                    if (!AssetDatabase.GetDependencies(candidates[i], false).Any(IsGenerated)) continue;
+                    if (candidates[i].EndsWith(".unity", StringComparison.Ordinal)) closedScenes.Add(candidates[i]);
+                    else blockers.Add(candidates[i]);
+                }
+            }
+            finally { EditorUtility.ClearProgressBar(); }
+
+            if (blockers.Count > 0)
+            {
+                string list = string.Join("\n", blockers.Take(10)) + (blockers.Count > 10 ? "\n… и ещё " + (blockers.Count - 10) : "");
+                report = "Кэш аватаров не очищен: эти объекты и файлы вне кэша используют его ассеты и сломались бы.\n" + string.Join("\n", blockers) +
+                    "\n\nУпрощённые или вырезанные меши можно вернуть кнопкой «Вернуть все оригиналы» на вкладке «Инструменты».";
+                EditorUtility.DisplayDialog("BSLK Optimizer", "Кэш не очищен: его ассеты используются вне папки " + root + ":\n\n" + list +
+                    "\n\nУпрощённые или вырезанные меши верните кнопкой «Вернуть все оригиналы» на вкладке «Инструменты». Полный список — на вкладке «Лимиты».", "OK");
+                tab = 1;
+                Repaint();
+                return;
+            }
+
+            long bytes = 0;
+            int files = 0;
+            foreach (string file in Directory.GetFiles(fullRoot, "*", SearchOption.AllDirectories))
+            {
+                if (file.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)) continue;
+                files++;
+                bytes += new FileInfo(file).Length;
+            }
+            int prefabs = AssetDatabase.FindAssets("t:Prefab", new[] { root }).Length;
+            string message = "Будет удалена папка " + root + ":\nклубных копий (prefab): " + prefabs + ", файлов: " + files + ", " + (bytes / (1024f * 1024f)).ToString("0.#") + " MB на диске." +
+                (clubs.Count > 0 ? "\n\nКлубные копии в открытых сценах (" + clubs.Count + ") тоже будут удалены из сцены." : "") +
+                (closedScenes.Count > 0 ? "\n\nВ закрытых сценах клубные копии станут «Missing Prefab»:\n" + string.Join("\n", closedScenes.Take(5)) + (closedScenes.Count > 5 ? "\n…" : "") : "") +
+                "\n\nИсходные аватары и их файлы не затрагиваются. Удаление нельзя отменить.";
+            if (!EditorUtility.DisplayDialog("Очистить кэш аватаров", message, "Удалить", "Отмена")) return;
+
+            // The source may have been hidden by "Показать Club"; do not leave it hidden once the copy is gone.
+            if (lastSource != null && !lastSource.activeSelf && lastResult != null && clubs.Contains(lastResult))
+            {
+                Undo.RecordObject(lastSource, "Показать исходник");
+                lastSource.SetActive(true);
+            }
+            Selection.objects = new Object[0];
+            foreach (GameObject club in clubs)
+            {
+                if (club == null) continue;
+                var scene = club.scene;
+                DestroyImmediate(club);
+                UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+            }
+            bool deleted = AssetDatabase.DeleteAsset(root);
+            lastResult = null;
+            simplifyOriginal = null; simplifyResult = null; simplified = null;
+            insights = null;
+            report = deleted
+                ? "Кэш аватаров очищен: удалена папка " + root + " (" + files + " файлов, " + (bytes / (1024f * 1024f)).ToString("0.#") + " MB), клубных копий в сцене: " + clubs.Count + "." +
+                  (clubs.Count > 0 ? " Сохраните сцену, чтобы изменения остались." : "")
+                : "Не удалось удалить папку " + root + ". Возможно, файлы заняты другой программой; закройте её и повторите.";
+            if (!deleted) EditorUtility.DisplayDialog("BSLK Optimizer", report, "OK");
+            tab = 1;
             Repaint();
         }
 
-        private void OnGUI()
-        {
-            EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
-            GameObject newLeft = (GameObject)EditorGUILayout.ObjectField(left, typeof(GameObject), true, GUILayout.Width(200));
-            GameObject newRight = (GameObject)EditorGUILayout.ObjectField(right, typeof(GameObject), true, GUILayout.Width(200));
-            if (newLeft != left || newRight != right) { left = newLeft; right = newRight; Setup(); }
-            GUILayout.FlexibleSpace();
-            if (GUILayout.Button("Спереди", EditorStyles.toolbarButton)) View(pivot, distance, 180);
-            if (GUILayout.Button("Сзади", EditorStyles.toolbarButton)) View(pivot, distance, 0);
-            if (GUILayout.Button("Сбоку", EditorStyles.toolbarButton)) View(pivot, distance, 90);
-            using (new EditorGUI.DisabledScope(head == null))
-                if (GUILayout.Button("Лицо", EditorStyles.toolbarButton)) View(head.position + Vector3.up * 0.05f, size * 0.25f, 180);
-            if (GUILayout.Button("Обновить", EditorStyles.toolbarButton)) Setup();
-            EditorGUILayout.EndHorizontal();
-
-            Rect area = GUILayoutUtility.GetRect(position.width, position.height - 22);
-            Rect leftRect = new Rect(area.x, area.y, area.width / 2 - 1, area.height);
-            Rect rightRect = new Rect(area.x + area.width / 2 + 1, area.y, area.width / 2 - 1, area.height);
-            Draw(leftPreview, leftRect, left != null ? "Исходник: " + left.name : "Перетащите исходник в поле слева");
-            Draw(rightPreview, rightRect, right != null ? BSLKClubOptimizer.Suffix + ": " + right.name : "Перетащите копию в поле справа");
-            EditorGUI.DrawRect(new Rect(area.x + area.width / 2 - 1, area.y, 2, area.height), new Color(0, 0, 0, 0.6f));
-            GUI.Label(new Rect(area.x + 8, area.yMax - 20, area.width - 16, 18), "Перетаскивание — вращение, правая кнопка — сдвиг, колесо — масштаб", EditorStyles.miniLabel);
-
-            // One camera for both views: the same drag, pan and zoom apply to source and copy.
-            Event e = Event.current;
-            if (!area.Contains(e.mousePosition)) return;
-            if (e.type == EventType.MouseDrag && e.button == 0) { orbit += new Vector2(e.delta.x, e.delta.y) * 0.4f; orbit.y = Mathf.Clamp(orbit.y, -85, 85); e.Use(); Repaint(); }
-            else if (e.type == EventType.MouseDrag && (e.button == 1 || e.button == 2))
-            {
-                Quaternion rotation = Quaternion.Euler(orbit.y, orbit.x, 0);
-                pivot += (rotation * Vector3.left * e.delta.x + rotation * Vector3.up * e.delta.y) * distance * 0.002f;
-                e.Use(); Repaint();
-            }
-            else if (e.type == EventType.ScrollWheel) { distance = Mathf.Clamp(distance * (1 + e.delta.y * 0.05f), 0.05f, 100); e.Use(); Repaint(); }
-        }
-
-        private void Draw(PreviewRenderUtility preview, Rect rect, string label)
-        {
-            if (preview == null || rect.width < 2 || rect.height < 2) return;
-            if (Event.current.type == EventType.Repaint)
-            {
-                preview.BeginPreview(rect, GUIStyle.none);
-                Quaternion rotation = Quaternion.Euler(orbit.y, orbit.x, 0);
-                preview.camera.transform.position = pivot + rotation * (Vector3.back * distance);
-                preview.camera.transform.rotation = rotation;
-                preview.Render(true);
-                preview.EndAndDrawPreview(rect);
-            }
-            GUI.Label(new Rect(rect.x + 8, rect.y + 6, rect.width - 16, 18), label, EditorStyles.whiteBoldLabel);
-        }
     }
 
     // Poiyomi Toon materials of an avatar: unlock the optimized shader and switch to realistic lighting.
