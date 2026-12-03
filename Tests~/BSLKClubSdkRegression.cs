@@ -21,6 +21,9 @@ public static class BSLKClubSdkRegression
             AssetDatabase.CreateFolder("Assets", Path.GetFileName(fixture));
             var root = new GameObject("SdkAvatar");
             var descriptor = root.AddComponent<VRCAvatarDescriptor>();
+            Type pipelineType = FindType("VRC.Core.PipelineManager");
+            Component pipeline = root.GetComponent(pipelineType) ?? root.AddComponent(pipelineType);
+            pipelineType.GetField("blueprintId").SetValue(pipeline, "avtr_00000000-0000-0000-0000-000000000000");
             var wardrobe = new GameObject("Shirt"); wardrobe.transform.SetParent(root.transform);
             var mesh = new Mesh { vertices = new[] { Vector3.zero, Vector3.right, Vector3.up }, triangles = new[] { 0, 1, 2 } };
             wardrobe.AddComponent<MeshFilter>().sharedMesh = mesh;
@@ -98,6 +101,10 @@ public static class BSLKClubSdkRegression
             Debug.Log("SDK BEFORE: collisions=" + before.collisions + " triangles=" + before.triangles);
             var result = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { optimizeTextures = false });
             if (!BSLKClubSdk.TryRead(result.avatar, out var after, out reason)) throw new Exception("SDK stats after copy unavailable: " + reason);
+            if ((string)pipelineType.GetField("blueprintId").GetValue(result.avatar.GetComponent(pipelineType)) != "" ||
+                (string)pipelineType.GetField("blueprintId").GetValue(pipeline) != "avtr_00000000-0000-0000-0000-000000000000")
+                throw new Exception("Club copy must not keep the source blueprint ID; the source must keep it");
+            Debug.Log("PASS: Club copy uploads as a new avatar (blueprint ID reset, source unchanged)");
             var copiedBone = result.avatar.GetComponentInChildren<VRCPhysBone>();
             if (copiedBone.colliders.Count != 1 || physBone.colliders.Count != 3) throw new Exception("PhysBone cleanup/isolation failed");
             if (copiedBone.ignoreTransforms.Count != 0 || physBone.ignoreTransforms.Count != 1) throw new Exception("Missing ignoreTransforms entry left behind");

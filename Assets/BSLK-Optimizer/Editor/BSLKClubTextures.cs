@@ -70,7 +70,9 @@ namespace BSLK.Optimizer
                     TextureImporterFormat acceptedFormat = baseFormat;
                     // First try PC compression at current resolution; then halve until error budget is exhausted.
                     int candidateSize = Mathf.NextPowerOfTwo(acceptedMax);
-                    while (candidateSize >= options.minimumTextureSize)
+                    // Compression at the current size is tried even below the minimum: the minimum only
+                    // limits halving, small uncompressed textures still get PC compression.
+                    for (bool first = true; first || candidateSize >= options.minimumTextureSize; first = false)
                     {
                         bool passed = false, applied = false;
                         foreach (TextureImporterFormat format in formats)
@@ -259,6 +261,17 @@ namespace BSLK.Optimizer
                 }
             }
             using (var serialized = new SerializedObject(material))
+            {
+                // Poiyomi renames properties marked "Renamed" (tag <property>Animated = 2) after the material's
+                // name when it locks the shader; animations then target that name, so such materials stay apart.
+                SerializedProperty tags = serialized.FindProperty("stringTagMap");
+                if (tags != null && tags.isArray)
+                    for (int i = 0; i < tags.arraySize; i++)
+                    {
+                        SerializedProperty pair = tags.GetArrayElementAtIndex(i);
+                        string key = pair.FindPropertyRelative("first")?.stringValue, value = pair.FindPropertyRelative("second")?.stringValue;
+                        if (key != null && key.EndsWith("Animated", StringComparison.Ordinal) && value == "2") { text.Append("|renamed:").Append(material.name); break; }
+                    }
                 foreach (string name in new[] { "stringTagMap", "disabledShaderPasses" })
                 {
                     SerializedProperty property = serialized.FindProperty(name);
@@ -267,6 +280,7 @@ namespace BSLK.Optimizer
                     for (property.Next(true); !SerializedProperty.EqualContents(property, end); property.Next(true))
                         if (property.propertyType == SerializedPropertyType.String) text.Append('|').Append(property.stringValue);
                 }
+            }
             return text.ToString();
         }
 

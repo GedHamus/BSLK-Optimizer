@@ -31,7 +31,8 @@ namespace BSLK.Optimizer
             public bool mergeMeshes = true;
             public bool removeUnusedShapesAndBones = true;
             public bool keepMmdShapes = true;
-            public bool removeHiddenBody = true;
+            // Off by default: cutting the body is opt-in, it changes how the avatar looks with clothing removed.
+            public bool removeHiddenBody = false;
             // Worn clothing that still has a menu toggle counts as cover; taking it off in game shows a gap.
             public bool hiddenUnderToggledClothing = true;
             // PhysBones whose colliders are dropped: "path#index" keys from BSLKClubInsights.PhysBones.
@@ -60,6 +61,8 @@ namespace BSLK.Optimizer
             public readonly HashSet<string> rendererPaths = new HashSet<string>();
             public readonly HashSet<AnimationClip> nestedClips = new HashSet<AnimationClip>();
             public readonly HashSet<AnimationClip> modifiedClips = new HashSet<AnimationClip>();
+            // Copy transform -> source transform, matched right after cloning (names may repeat).
+            public readonly Dictionary<Transform, Transform> sources = new Dictionary<Transform, Transform>();
         }
 
         public static Result Create(GameObject source, Options options)
@@ -90,6 +93,10 @@ namespace BSLK.Optimizer
                 context.avatar.name = source.name + " [" + Suffix + "]";
                 if (PrefabUtility.IsPartOfPrefabInstance(context.avatar))
                     PrefabUtility.UnpackPrefabInstance(context.avatar, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
+                ResetBlueprintId(context);
+                Transform[] copied = context.avatar.GetComponentsInChildren<Transform>(true), originals = source.GetComponentsInChildren<Transform>(true);
+                if (copied.Length == originals.Length)
+                    for (int i = 0; i < copied.Length; i++) context.sources[copied[i]] = originals[i];
                 options.cancellationToken.ThrowIfCancellationRequested();
 
                 // Copy references before modifying anything: includes animation material swaps and SDK assets.
@@ -126,7 +133,7 @@ namespace BSLK.Optimizer
                 if (options.removeUnusedShapesAndBones) RemoveUnusedShapesAndBones(context, options);
                 StripColliders(context, options.stripColliders);
                 if (options.optimizeTextures) BSLKClubTextures.Optimize(context, options);
-                RestoreReadability(context, source);
+                RestoreReadability(context);
 
                 // Persist all data to a prefab; a successful result never relies on transient mesh instances.
                 foreach (string path in context.copiedPaths)
@@ -161,6 +168,24 @@ namespace BSLK.Optimizer
                 throw;
             }
             finally { EditorUtility.ClearProgressBar(); }
+        }
+
+        // The copy must upload as a new avatar: with the source's VRChat blueprint ID the SDK would
+        // update (overwrite) the source avatar on the server instead.
+        private static void ResetBlueprintId(Context c)
+        {
+            foreach (Component component in c.avatar.GetComponentsInChildren<Component>(true))
+            {
+                if (component == null || component.GetType().Name != "PipelineManager") continue;
+                using (var serialized = new SerializedObject(component))
+                {
+                    SerializedProperty id = serialized.FindProperty("blueprintId");
+                    if (id == null || id.propertyType != SerializedPropertyType.String || string.IsNullOrEmpty(id.stringValue)) continue;
+                    id.stringValue = "";
+                    serialized.ApplyModifiedPropertiesWithoutUndo();
+                    c.notes.Add("Сброшен ID аватара VRChat (blueprintId) у копии: клубная версия загрузится как новый аватар и не перезапишет исходный.");
+                }
+            }
         }
 
         // The asset graph is copied before outfit removal; drop what the saved prefab no longer uses
@@ -360,13 +385,13 @@ namespace BSLK.Optimizer
 
         // Result meshes were made readable for editing; a renderer whose source mesh had Read/Write off
         // gets it off again, so the club avatar does not carry extra CPU mesh memory.
-        private static void RestoreReadability(Context c, GameObject source)
+        private static void RestoreReadability(Context c)
         {
             foreach (Renderer renderer in c.avatar.GetComponentsInChildren<Renderer>(true))
             {
                 Mesh mesh = BSLKClubGeometry.MeshOf(renderer);
                 if (mesh == null || !mesh.isReadable || !c.copiedPaths.Contains(AssetDatabase.GetAssetPath(mesh))) continue;
-                Transform original = source.transform.Find(Relative(renderer.transform, c));
+                c.sources.TryGetValue(renderer.transform, out Transform original);
                 Renderer sourceRenderer = original != null ? original.GetComponent<Renderer>() : null;
                 Mesh sourceMesh = sourceRenderer != null ? BSLKClubGeometry.MeshOf(sourceRenderer) : null;
                 if (sourceMesh != null && !sourceMesh.isReadable) BSLKClubGeometry.SetReadable(mesh, false);
@@ -821,6 +846,18 @@ namespace BSLK.Optimizer
                 result[i]++;
                 remaining--;
             }
+            // A small effect next to a large one must not round down to zero and vanish: every system that
+            // had particles keeps at least one, taken from the largest allocation.
+            for (int i = 0; i < result.Length; i++)
+            {
+                if (result[i] > 0 || counts[i] <= 0) continue;
+                int donor = -1;
+                for (int j = 0; j < result.Length; j++)
+                    if (result[j] > 1 && (donor < 0 || result[j] > result[donor])) donor = j;
+                if (donor < 0) break;
+                result[donor]--;
+                result[i]++;
+            }
             return result;
         }
 
@@ -1040,7 +1077,8 @@ namespace BSLK.Optimizer
                         {
                             Transform t = pending.Pop();
                             // Disabled transforms do not simulate; this matches the SDK count on test avatars.
-                            if (ignored.Contains(t) || !t.gameObject.activeInHierarchy) continue;
+                            // Relative to the avatar root: the club copy is hidden in the scene but still counts.
+                            if (ignored.Contains(t) || !BSLKClubGeometry.ActiveInAvatar(t.gameObject, root)) continue;
                             entry.transforms++;
                             foreach (Transform child in t) pending.Push(child);
                         }

@@ -65,6 +65,8 @@ public static class BSLKClubRegression
         }
         Check(true, "Particle budget: 100 randomized cases, exact sum and per-system bounds");
         Check(BSLKClubOptimizer.AllocateParticleBudget(new[] { int.MaxValue, int.MaxValue }, 2000).Sum() == 2000, "Particle budget cannot overflow Int32");
+        int[] small = BSLKClubOptimizer.AllocateParticleBudget(new[] { 10, 100000, 0 }, 2000);
+        Check(small[0] >= 1 && small[2] == 0 && small.Sum() == 2000, "Small particle systems keep at least one particle");
     }
 
     private static void PixelError()

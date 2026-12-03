@@ -129,9 +129,9 @@ namespace BSLK.Optimizer
                     lights.AddRange(roots[i].GetComponentsInChildren<Light>(true));
             }
 
-            Undo.SetCurrentGroupName("BSLK-Optimizer: удаление источников света");
+            // Runs on the freshly created club copy, whose creation is one Undo step: no per-component records.
             for (int i = 0; i < lights.Count; i++)
-                Undo.DestroyObjectImmediate(lights[i]);
+                UnityEngine.Object.DestroyImmediate(lights[i]);
 
             return lights.Count;
         }
@@ -164,11 +164,10 @@ namespace BSLK.Optimizer
                 }
             }
 
-            Undo.SetCurrentGroupName("BSLK-Optimizer: удаление Camera и AudioListener");
             for (int i = 0; i < cameras.Count; i++)
-                Undo.DestroyObjectImmediate(cameras[i]);
+                UnityEngine.Object.DestroyImmediate(cameras[i]);
             for (int i = 0; i < listeners.Count; i++)
-                Undo.DestroyObjectImmediate(listeners[i]);
+                UnityEngine.Object.DestroyImmediate(listeners[i]);
 
             report.cameras = cameras.Count;
             report.audioListeners = listeners.Count;
@@ -197,9 +196,8 @@ namespace BSLK.Optimizer
                     probes.AddRange(roots[i].GetComponentsInChildren<ReflectionProbe>(true));
             }
 
-            Undo.SetCurrentGroupName("BSLK-Optimizer: удаление Reflection Probe");
             for (int i = 0; i < probes.Count; i++)
-                Undo.DestroyObjectImmediate(probes[i]);
+                UnityEngine.Object.DestroyImmediate(probes[i]);
 
             return probes.Count;
         }
@@ -262,8 +260,6 @@ namespace BSLK.Optimizer
             if (!TryCollectRenderers(avatar, renderers))
                 return 0;
 
-            Undo.SetCurrentGroupName("BSLK-Optimizer: удаление пустых слотов материалов");
-
             int cleaned = 0;
             for (int i = 0; i < renderers.Count; i++)
             {
@@ -301,7 +297,6 @@ namespace BSLK.Optimizer
                     continue;
                 }
 
-                Undo.RecordObject(renderers[i], "BSLK-Optimizer: удаление пустых слотов материалов");
                 renderers[i].sharedMaterials = newMaterials;
                 cleaned += nullCount;
             }
@@ -733,11 +728,8 @@ namespace BSLK.Optimizer
 
             for (int i = 0; i < renderers.Count; i++)
             {
-                if (EditorUtility.DisplayCancelableProgressBar(
-                        "BSLK-Optimizer",
-                        string.Format("Обработка костей... {0}/{1}", i + 1, renderers.Count),
-                        (float)(i + 1) / renderers.Count))
-                    break;
+                // Cancelling throws, so the club transaction removes the unfinished copy instead of going on.
+                BSLKClubOptimizer.Progress(string.Format("Обработка костей... {0}/{1}", i + 1, renderers.Count), (float)(i + 1) / renderers.Count);
 
                 SkinnedMeshRenderer renderer = renderers[i];
                 Mesh mesh = renderer.sharedMesh;
@@ -789,7 +781,6 @@ namespace BSLK.Optimizer
                 mesh = UnityEngine.Object.Instantiate(mesh);
                 mesh.name = renderer.sharedMesh.name + "_Bones";
                 (save ?? SaveGeneratedMesh)(mesh);
-                Undo.RecordObject(renderer, "BSLK-Optimizer: копия меша для костей");
                 renderer.sharedMesh = mesh;
 
                 int[] remap = new int[used.Length];
@@ -829,8 +820,6 @@ namespace BSLK.Optimizer
                     }
                     newWeights[w] = bw1;
                 }
-
-                Undo.RecordObject(renderer, "BSLK-Optimizer: удаление неиспользуемых костей");
 
                 mesh.SetBoneWeights(newBonesPerVertex, newWeights);
                 newBonesPerVertex.Dispose();
@@ -1264,7 +1253,6 @@ namespace BSLK.Optimizer
             }
 
             int removed = 0;
-            Undo.SetCurrentGroupName("BSLK-Optimizer: удаление Missing Scripts");
             for (int i = 0; i < targets.Count; i++)
             {
                 GameObject go = targets[i];
@@ -1278,7 +1266,6 @@ namespace BSLK.Optimizer
                 if (missing == 0)
                     continue;
 
-                Undo.RecordObject(go, "BSLK-Optimizer: удаление Missing Scripts");
                 GameObjectUtility.RemoveMonoBehavioursWithMissingScript(go);
                 removed += missing;
             }
@@ -1541,6 +1528,15 @@ namespace BSLK.Optimizer
             }
         }
 
+        // Active as part of the avatar, whether or not the avatar root itself is shown: the club copy
+        // stays hidden next to the source in the scene, and the tools must still see its outfit.
+        internal static bool ActiveInAvatar(GameObject gameObject, Transform root)
+        {
+            for (Transform t = gameObject.transform; t != null && t != root; t = t.parent)
+                if (!t.gameObject.activeSelf) return false;
+            return true;
+        }
+
         internal static bool Editable(Mesh mesh)
         {
             if (mesh == null || !mesh.isReadable) return false;
@@ -1611,7 +1607,8 @@ namespace BSLK.Optimizer
             if (p.hasColors) mesh.SetColors(p.colors);
             for (int i = 0; i < 8; i++)
             {
-                if (p.uvDimensions[i] == 2) mesh.SetUVs(i, p.uvs[i].Select(v => (Vector2)v).ToList());
+                // One-component UVs are written as two components: the value in x is kept.
+                if (p.uvDimensions[i] == 1 || p.uvDimensions[i] == 2) mesh.SetUVs(i, p.uvs[i].Select(v => (Vector2)v).ToList());
                 else if (p.uvDimensions[i] == 3) mesh.SetUVs(i, p.uvs[i].Select(v => (Vector3)v).ToList());
                 else if (p.uvDimensions[i] == 4) mesh.SetUVs(i, p.uvs[i]);
             }
@@ -2221,7 +2218,8 @@ namespace BSLK.Optimizer
                 return hits.Count;
             };
             int required = core.Count > 0 ? Math.Max(1, core.Count - 2) : 5;
-            var skinned = avatar.GetComponentsInChildren<SkinnedMeshRenderer>(false).Where(r => r.enabled && r.sharedMesh != null).ToList();
+            var skinned = avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true)
+                .Where(r => r.enabled && r.sharedMesh != null && BSLKClubGeometry.ActiveInAvatar(r.gameObject, avatar.transform)).ToList();
             Component descriptor = avatar.GetComponents<Component>().FirstOrDefault(x => x != null && x.GetType().Name == "VRCAvatarDescriptor");
             if (descriptor != null)
                 using (var serialized = new UnityEditor.SerializedObject(descriptor))

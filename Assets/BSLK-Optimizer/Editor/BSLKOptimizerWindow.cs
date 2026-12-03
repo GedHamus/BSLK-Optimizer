@@ -22,7 +22,8 @@ namespace BSLK.Optimizer
         [SerializeField] private bool mergeMeshes = true;
         [SerializeField] private bool removeUnusedShapesAndBones = true;
         [SerializeField] private bool keepMmdShapes = true;
-        [SerializeField] private bool removeHiddenBody = true;
+        // New field name: windows already open keep a serialized "true" under the old name, and must start off too.
+        [SerializeField] private bool cutHiddenBody = false;
         [SerializeField] private bool hiddenUnderToggledClothing = true;
         [SerializeField] private SkinnedMeshRenderer hiddenBody;
         [SerializeField] private List<Texture> protectedTextures = new List<Texture>();
@@ -50,6 +51,7 @@ namespace BSLK.Optimizer
         [SerializeField] private int autoBudget = (int)BSLKClubOptimizer.TriangleLimit;
         [SerializeField] private bool autoProtectFaceHands = true;
         private bool updating;
+        private bool runQueued;
         private string updateStatus = "";
 
         // ---- Look: BELKA&STRELKA club colours.
@@ -188,8 +190,8 @@ namespace BSLK.Optimizer
                 removeUnusedShapesAndBones = EditorGUILayout.ToggleLeft("Удалять неиспользуемые blend shapes и привязки костей", removeUnusedShapesAndBones);
                 using (new EditorGUI.DisabledScope(!removeUnusedShapesAndBones))
                     keepMmdShapes = EditorGUILayout.ToggleLeft("Сохранять MMD-ключи лица", keepMmdShapes);
-                removeHiddenBody = EditorGUILayout.ToggleLeft("Вырезать тело под одеждой, если после удаления выключенного всё ещё больше 500K", removeHiddenBody);
-                using (new EditorGUI.DisabledScope(!removeHiddenBody))
+                cutHiddenBody = EditorGUILayout.ToggleLeft("Вырезать тело под одеждой, если после удаления выключенного всё ещё больше 500K", cutHiddenBody);
+                using (new EditorGUI.DisabledScope(!cutHiddenBody))
                     hiddenUnderToggledClothing = EditorGUILayout.ToggleLeft(ToggledCoverLabel, hiddenUnderToggledClothing);
                 GUILayout.Label("Лицо, visemes, всё, на что ссылаются компоненты (VRCFury и др.), рендереры с анимацией материалов или включения и объекты под вложенными Animator не объединяются.", small);
                 EditorGUI.indentLevel--;
@@ -221,7 +223,8 @@ namespace BSLK.Optimizer
             using (new EditorGUI.DisabledScope(avatar == null || EditorApplication.isPlayingOrWillChangePlaymode))
             {
                 // Long operations run after this GUI pass so progress bars and refreshes cannot break layout.
-                if (ColoredButton("Создать клубную версию", Orange)) EditorApplication.delayCall += Run;
+                // A second click before the run starts must not queue a second copy.
+                if (ColoredButton("Создать клубную версию", Orange) && !runQueued) { runQueued = true; EditorApplication.delayCall += Run; }
                 if (GUILayout.Button("Проверить лимиты без изменений", GUILayout.Height(26)))
                 {
                     report = BSLKClubOptimizer.Analyze(avatar);
@@ -289,7 +292,7 @@ namespace BSLK.Optimizer
             PhysBoneTool();
             BeginCard("Проверка после сборки", Orange);
             GUILayout.Label("VRCFury и другие build-плагины запускаются на временной копии, как при загрузке, и лимиты считаются на результате.", small);
-            using (new EditorGUI.DisabledScope(lastResult == null && avatar == null))
+            using (new EditorGUI.DisabledScope(AutoTarget == null))
                 // VRCFury saves all modified project assets during a build, exactly as on upload.
                 if (GUILayout.Button("Проверить после сборки", GUILayout.Height(26)) &&
                     EditorUtility.DisplayDialog("BSLK Optimizer", "Build-плагины будут запущены на временной копии, как при загрузке. VRCFury при этом сохраняет все несохранённые изменения ассетов проекта. Продолжить?", "Проверить", "Отмена"))
@@ -409,7 +412,7 @@ namespace BSLK.Optimizer
                 if (GUILayout.Button("Выбрать", GUILayout.Width(70))) Select(renderer.gameObject);
                 EditorGUILayout.EndHorizontal();
             }
-            if (restore != null) { SetMesh(restore, OriginalOf(BSLKClubGeometry.MeshOf(restore))); simplified = null; }
+            if (restore != null) { SetMesh(restore, OriginalOf(BSLKClubGeometry.MeshOf(restore))); PersistToResult(restore); simplified = null; }
             using (new EditorGUI.DisabledScope(simplified.Count == 0))
                 if (GUILayout.Button("Вернуть все оригиналы", GUILayout.Height(24))) RestoreAll();
             EndCard();
@@ -452,7 +455,11 @@ namespace BSLK.Optimizer
         {
             Undo.SetCurrentGroupName("Вернуть оригинальные меши");
             int group = Undo.GetCurrentGroup();
-            foreach (Renderer renderer in FindSimplified()) SetMesh(renderer, OriginalOf(BSLKClubGeometry.MeshOf(renderer)));
+            foreach (Renderer renderer in FindSimplified())
+            {
+                SetMesh(renderer, OriginalOf(BSLKClubGeometry.MeshOf(renderer)));
+                PersistToResult(renderer);
+            }
             Undo.CollapseUndoOperations(group);
             simplified = null;
             simplifyOriginal = null; simplifyResult = null;
@@ -549,15 +556,19 @@ namespace BSLK.Optimizer
             Undo.SetCurrentGroupName("Вырезать тело под одеждой");
             int group = Undo.GetCurrentGroup();
             Undo.RecordObjects(renderers, "Вырезать тело под одеждой");
+            // The club copy stays hidden next to the source; ray tests need posed, active renderers.
+            bool hidden = !target.activeSelf;
             try
             {
                 string folder = target == lastResult ? ResultFolder() : SimplifiedFolder();
                 if (hiddenBody == null || !hiddenBody.transform.IsChildOf(target.transform)) throw new InvalidOperationException("Выберите меш тела этого аватара.");
+                if (hidden) target.SetActive(true);
                 BSLKClubOcclusion.RemoveHiddenTriangles(target, new List<Renderer> { hiddenBody }, renderer => hiddenUnderToggledClothing || !toggleable.Contains(renderer), mesh =>
                 {
                     AssetDatabase.CreateAsset(mesh, AssetDatabase.GenerateUniqueAssetPath(folder + "/" + mesh.name + "_hidden.asset"));
                     return mesh;
                 }, notes, BSLKClubOptimizer.LiveShapes(target, clips, hiddenUnderToggledClothing));
+                if (hidden) { target.SetActive(false); hidden = false; }
                 // Remember each original so the cut can be undone from the list of changed meshes later.
                 foreach (SkinnedMeshRenderer renderer in renderers)
                 {
@@ -568,12 +579,18 @@ namespace BSLK.Optimizer
                     importer.SaveAndReimport();
                     renderer.sharedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(path);
                     if (PrefabUtility.IsPartOfPrefabInstance(renderer)) PrefabUtility.RecordPrefabInstancePropertyModifications(renderer);
+                    PersistToResult(renderer);
                 }
-                hiddenNote = string.Join("\n", notes) + "\nТреугольников: " + trianglesBefore + " → " + BSLKClubOptimizer.TriangleTotal(target) + ".";
+                hiddenNote = string.Join("\n", notes) + "\nТреугольников: " + trianglesBefore + " → " + BSLKClubOptimizer.TriangleTotal(target) + "." +
+                    (target == lastResult ? " Изменения сохранены в Club.prefab." : "");
             }
             catch (OperationCanceledException) { hiddenNote = "Отменено."; }
             catch (Exception exception) { hiddenNote = "Не удалось вырезать: " + exception.Message; Debug.LogException(exception); }
-            finally { EditorUtility.ClearProgressBar(); }
+            finally
+            {
+                if (hidden && target != null) target.SetActive(false);
+                EditorUtility.ClearProgressBar();
+            }
             Undo.CollapseUndoOperations(group);
             simplified = null;
             insights = BSLKClubInsights.Collect(target);
@@ -588,7 +605,9 @@ namespace BSLK.Optimizer
             public int triangles, planned;
         }
 
-        private GameObject AutoTarget { get { return lastResult != null ? lastResult : avatar; } }
+        // The club copy of the avatar chosen on the first tab; after choosing another avatar, that avatar
+        // itself, never the copy left over from an earlier one.
+        private GameObject AutoTarget { get { return lastResult != null && lastSource != null && lastSource == avatar ? lastResult : avatar; } }
 
         private void AutoSimplifyTool()
         {
@@ -628,7 +647,7 @@ namespace BSLK.Optimizer
         private List<PlanEntry> Plan(GameObject target, int budget, out string note)
         {
             var renderers = target.GetComponentsInChildren<Renderer>(true)
-                .Where(r => r.gameObject.activeInHierarchy && (r is SkinnedMeshRenderer || r is MeshRenderer) && BSLKClubGeometry.MeshOf(r) != null).ToList();
+                .Where(r => BSLKClubGeometry.ActiveInAvatar(r.gameObject, target.transform) && (r is SkinnedMeshRenderer || r is MeshRenderer) && BSLKClubGeometry.MeshOf(r) != null).ToList();
             long total = renderers.Sum(r => (long)BSLKClubGeometry.TriangleCount(OriginalOf(BSLKClubGeometry.MeshOf(r)) ?? BSLKClubGeometry.MeshOf(r)));
             var face = new HashSet<Renderer>();
             Component descriptor = target.GetComponents<Component>().FirstOrDefault(x => x != null && x.GetType().Name == "VRCAvatarDescriptor");
@@ -670,17 +689,19 @@ namespace BSLK.Optimizer
                     if (entry.renderer == null || entry.triangles == 0) continue;
                     EditorUtility.DisplayProgressBar("BSLK Optimizer", "Упрощение " + entry.renderer.name, (float)i / autoPlan.Count);
                     SimplifyRenderer(entry.renderer, (float)entry.planned / entry.triangles, autoProtectFaceHands ? ProtectedBones(entry.renderer) : null);
+                    PersistToResult(entry.renderer);
                 }
             }
             catch (Exception exception) { EditorUtility.DisplayDialog("BSLK Optimizer", "Автоупрощение остановлено: " + exception.Message, "OK"); }
             finally { EditorUtility.ClearProgressBar(); }
             Undo.CollapseUndoOperations(group);
             GameObject target = AutoTarget;
-            long total = target.GetComponentsInChildren<Renderer>(true).Where(r => r.gameObject.activeInHierarchy && BSLKClubGeometry.MeshOf(r) != null)
-                .Sum(r => (long)BSLKClubGeometry.TriangleCount(BSLKClubGeometry.MeshOf(r)));
-            autoPlanNote = "Применено. Теперь треугольников: " + total + " / " + autoBudget + ".";
             autoPlan = null;
             simplified = null;
+            if (target == null) { Repaint(); return; }
+            long total = target.GetComponentsInChildren<Renderer>(true).Where(r => BSLKClubGeometry.ActiveInAvatar(r.gameObject, target.transform) && BSLKClubGeometry.MeshOf(r) != null)
+                .Sum(r => (long)BSLKClubGeometry.TriangleCount(BSLKClubGeometry.MeshOf(r)));
+            autoPlanNote = "Применено. Теперь треугольников: " + total + " / " + autoBudget + "." + (target == lastResult ? " Изменения сохранены в Club.prefab." : "");
             insights = BSLKClubInsights.Collect(target);
             Repaint();
         }
@@ -738,17 +759,28 @@ namespace BSLK.Optimizer
 
         private void SaveSimplified()
         {
-            Object holder = simplifyTarget is SkinnedMeshRenderer ? (Object)simplifyTarget : simplifyTarget.GetComponent<MeshFilter>();
             string prefab = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(lastResult);
             ResultFolder();
-            PrefabUtility.ApplyObjectOverride(holder, prefab, InteractionMode.UserAction);
+            PersistToResult(simplifyTarget);
             report += "\n\nУпрощение: " + simplifyTarget.name + " — " + BSLKClubGeometry.TriangleCount(BSLKClubGeometry.MeshOf(simplifyTarget)) + " треугольников сохранено в " + prefab + ".";
             insights = BSLKClubInsights.Collect(lastResult);
         }
 
+        // A mesh change on the club copy also goes into its Club.prefab: only the changed mesh holder is
+        // applied, never the whole instance, whose hidden state in the scene must not reach the prefab.
+        private void PersistToResult(Renderer renderer)
+        {
+            if (!InResult(renderer)) return;
+            Object holder = renderer is SkinnedMeshRenderer ? (Object)renderer : renderer.GetComponent<MeshFilter>();
+            if (holder == null || !PrefabUtility.IsPartOfPrefabInstance(holder)) return;
+            string prefab = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(lastResult);
+            if (string.IsNullOrEmpty(prefab) || !prefab.StartsWith(BSLKClubOptimizer.OutputRoot + "/", StringComparison.Ordinal)) return;
+            PrefabUtility.ApplyObjectOverride(holder, prefab, InteractionMode.AutomatedAction);
+        }
+
         private void BuildCheck()
         {
-            GameObject target = lastResult != null ? lastResult : avatar;
+            GameObject target = AutoTarget;
             if (target == null) return;
             report += "\n\nПРОВЕРКА ПОСЛЕ СБОРКИ (" + target.name + ")\n" +
                 (BSLKClubSdk.TryAnalyzeBuilt(target, out string built, out string reason) ? built : "НЕ ПРОВЕРЕНО: " + reason);
@@ -765,13 +797,14 @@ namespace BSLK.Optimizer
 
         private void Run()
         {
+            runQueued = false;
             if (avatar == null) return;
             var options = new BSLKClubOptimizer.Options
             {
                 singleOutfit = singleOutfit, optimizeTextures = optimizeTextures,
                 limitParticles = limitParticles, minimumTextureSize = minimumTextureSize, textureError = textureError,
                 mergeTextures = mergeTextures, mergeMaterials = mergeMaterials, mergeMeshes = mergeMeshes,
-                removeUnusedShapesAndBones = removeUnusedShapesAndBones, keepMmdShapes = keepMmdShapes, removeHiddenBody = removeHiddenBody, hiddenUnderToggledClothing = hiddenUnderToggledClothing
+                removeUnusedShapesAndBones = removeUnusedShapesAndBones, keepMmdShapes = keepMmdShapes, removeHiddenBody = cutHiddenBody, hiddenUnderToggledClothing = hiddenUnderToggledClothing
             };
             foreach (Texture texture in protectedTextures) if (texture != null) options.protectedTextures.Add(texture);
             options.stripColliders.UnionWith(stripColliders);
@@ -994,7 +1027,7 @@ namespace BSLK.Optimizer
             if (locked.Length > 0)
             {
                 if (unlock == null) return "Найдено заблокированных материалов Poiyomi: " + locked.Length + ", но редактор Poiyomi (Thry) не найден. Разблокируйте их в инспекторе Poiyomi и повторите.";
-                object[] args = unlock.GetParameters().Select((p, i) => i == 0 ? (object)locked : p.HasDefaultValue ? p.DefaultValue : Activator.CreateInstance(p.ParameterType)).ToArray();
+                object[] args = unlock.GetParameters().Select((p, i) => i == 0 ? (object)locked : p.HasDefaultValue ? p.DefaultValue : p.ParameterType.IsValueType ? Activator.CreateInstance(p.ParameterType) : null).ToArray();
                 unlock.Invoke(null, args);
                 unlocked = locked.Count(m => isLocked == null || !(bool)isLocked.Invoke(null, new object[] { m }));
             }
