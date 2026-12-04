@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
@@ -23,21 +24,26 @@ namespace BSLK.Optimizer
             foreach (Texture texture in options.protectedTextures)
                 if (texture != null && context.copies.TryGetValue(texture, out Object copy) && copy is Texture t) protectedCopies.Add(t);
 
-            // Data maps may have shader semantics that image error cannot capture.
-            foreach (Material material in context.copies.Values.OfType<Material>())
+            // Data maps may have shader semantics that image error cannot capture. Names cover Standard,
+            // Poiyomi and lilToon (outline/fur vector maps, anisotropy tangents, smoothness, AO/shadow maps).
+            string[] dataNames = { "mask", "normal", "bump", "height", "metal", "rough", "detail", "occlusion", "smooth", "gloss",
+                "vector", "tangent", "parallax", "flow", "noise", "lut", "displace", "aomap", "shadowmap" };
+            foreach (Material material in context.copies.Values.OfType<Material>().Concat(context.persisted.OfType<Material>()))
                 foreach (string property in material.GetTexturePropertyNames())
                 {
                     string name = property.ToLowerInvariant();
-                    if (name.Contains("mask") || name.Contains("normal") || name.Contains("bump") || name.Contains("height") ||
-                        name.Contains("metal") || name.Contains("rough") || name.Contains("detail") || name.Contains("occlusion"))
-                    {
-                        Texture texture = material.GetTexture(property);
-                        if (texture != null) protectedCopies.Add(texture);
-                    }
+                    if (!dataNames.Any(name.Contains)) continue;
+                    Texture texture = material.GetTexture(property);
+                    if (texture != null) protectedCopies.Add(texture);
                 }
 
+            var sourceOf = new Dictionary<Texture2D, Texture2D>();
+            foreach (var pair in context.copies)
+                if (pair.Key is Texture2D original && pair.Value is Texture2D copy && !sourceOf.ContainsKey(copy)) sourceOf[copy] = original;
+            HashSet<Texture> counted = BSLKClubOptimizer.RendererTextures(context.avatar);
             Texture2D[] textures = BSLKClubOptimizer.Textures(context.avatar).OfType<Texture2D>().OrderByDescending(t => Bytes(t)).ToArray();
-            int changed = 0, protectedCount = 0;
+            var candidates = new List<Candidate>();
+            int protectedCount = 0;
             for (int i = 0; i < textures.Length; i++)
             {
                 Texture2D texture = textures[i];
@@ -49,93 +55,186 @@ namespace BSLK.Optimizer
                     !importer.sRGBTexture || !IsColorFormat(texture.format) || texture.width > 4096 || texture.height > 4096)
                 { protectedCount++; continue; }
 
-                TextureImporterPlatformSettings originalSettings = importer.GetPlatformTextureSettings("Standalone");
-                bool originalReadable = importer.isReadable;
+                var candidate = new Candidate
+                {
+                    path = path, importer = importer, original = importer.GetPlatformTextureSettings("Standalone"), originalReadable = importer.isReadable,
+                    width = texture.width, height = texture.height, mips = texture.mipmapCount > 1, beforeBytes = Bytes(texture), counts = counted.Contains(texture)
+                };
+                candidate.accepted = candidate.original;
+                candidate.bytes = candidate.beforeBytes;
+                candidate.size = Mathf.NextPowerOfTwo(Math.Max(texture.width, texture.height));
+                sourceOf.TryGetValue(texture, out candidate.source);
                 try
                 {
-                    int width = texture.width, height = texture.height;
-                    long beforeBytes = Bytes(texture);
-                    Color32[] reference = Readback(texture, width, height);
-                    TextureImporterPlatformSettings acceptedSettings = originalSettings;
-                    int acceptedMax = Math.Max(width, height);
-                    long acceptedBytes = beforeBytes;
-                    float lastError = 0;
-                    bool anyAccepted = false;
+                    Color32[] reference = Readback(texture, candidate.width, candidate.height);
                     // Retain existing block compression; BC7 only for uncompressed/automatic inputs. A fully
                     // opaque texture also tries DXT1, half the memory of BC7/DXT5; the error check decides.
-                    TextureImporterFormat baseFormat = IsCompact(texture.format) ? ExistingFormat(texture.format) : TextureImporterFormat.BC7;
-                    var formats = new List<TextureImporterFormat>();
-                    if (baseFormat != TextureImporterFormat.DXT1 && reference.All(p => p.a == 255)) formats.Add(TextureImporterFormat.DXT1);
-                    formats.Add(baseFormat);
-                    TextureImporterFormat acceptedFormat = baseFormat;
-                    // First try PC compression at current resolution; then halve until error budget is exhausted.
-                    int candidateSize = Mathf.NextPowerOfTwo(acceptedMax);
-                    // Compression at the current size is tried even below the minimum: the minimum only
-                    // limits halving, small uncompressed textures still get PC compression.
-                    for (bool first = true; first || candidateSize >= options.minimumTextureSize; first = false)
-                    {
-                        bool passed = false, applied = false;
-                        foreach (TextureImporterFormat format in formats)
-                        {
-                            BSLKClubOptimizer.Progress("Проверка " + texture.name + " → " + candidateSize + " " + format, (float)i / Math.Max(1, textures.Length));
-                            TextureImporterPlatformSettings settings = importer.GetPlatformTextureSettings("Standalone");
-                            settings.name = "Standalone";
-                            settings.overridden = true;
-                            settings.maxTextureSize = candidateSize;
-                            settings.format = format;
-                            settings.crunchedCompression = false;
-                            settings.compressionQuality = 100;
-                            importer.SetPlatformTextureSettings(settings);
-                            importer.SaveAndReimport();
-                            texture = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
-                            long candidateBytes = Bytes(texture);
-                            Color32[] candidate = Readback(texture, width, height);
-                            float error = Error(reference, candidate, out float damagedFraction);
-                            if (error > options.textureError || damagedFraction > 0.005f) continue;
-                            passed = true;
-                            if (candidateBytes < acceptedBytes)
-                            {
-                                acceptedSettings = importer.GetPlatformTextureSettings("Standalone");
-                                acceptedBytes = candidateBytes;
-                                acceptedMax = Math.Max(texture.width, texture.height);
-                                acceptedFormat = format;
-                                lastError = error;
-                                anyAccepted = true;
-                                applied = true;
-                                break;
-                            }
-                        }
-                        // Leave the importer in the last accepted state before stopping or halving again.
-                        if (!applied)
-                        {
-                            importer.SetPlatformTextureSettings(acceptedSettings);
-                            importer.SaveAndReimport();
-                            texture = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
-                        }
-                        if (!passed) break;
-                        candidateSize /= 2;
-                    }
-                    if (anyAccepted)
-                    {
-                        changed++;
-                        context.notes.Add("Текстура " + texture.name + ": " + width + "×" + height + " → max " + acceptedMax +
-                            ", " + (beforeBytes / 1048576.0).ToString("F2") + " → " + (acceptedBytes / 1048576.0).ToString("F2") +
-                            " MiB, " + acceptedFormat + ", ошибка " + lastError.ToString("F4") + ".");
-                    }
-                    // Read/Write affects CPU memory, not the GPU budget; do not advertise it as VRAM savings.
-                    if (importer.isReadable) { importer.isReadable = false; importer.SaveAndReimport(); }
+                    candidate.format = IsCompact(texture.format) ? ExistingFormat(texture.format) : TextureImporterFormat.BC7;
+                    if (candidate.format != TextureImporterFormat.DXT1 && reference.All(p => p.a == 255)) candidate.formats.Add(TextureImporterFormat.DXT1);
+                    candidate.formats.Add(candidate.format);
+                    // PC compression at the current resolution is always tried (even below the minimum size).
+                    Step result = TryStep(candidate, candidate.size, reference, options.textureError, (float)i / Math.Max(1, textures.Length));
+                    // Maximum saving: halve while the error stays within the threshold, budget or not.
+                    if (!options.textureBudgetOnly)
+                        for (int size = candidate.size / 2; result != Step.Failed && size >= options.minimumTextureSize; size /= 2)
+                            result = TryStep(candidate, size, reference, options.textureError, (float)i / Math.Max(1, textures.Length));
+                    candidates.Add(candidate);
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception error)
+                catch (Exception error) { Restore(candidate, context, error); }
+            }
+            if (options.textureBudgetOnly) ShrinkToBudget(context, options, candidates);
+            int changed = 0;
+            foreach (Candidate candidate in candidates)
+            {
+                // Read/Write affects CPU memory, not the GPU budget; do not advertise it as VRAM savings.
+                if (candidate.importer.isReadable) { candidate.importer.isReadable = false; candidate.importer.SaveAndReimport(); }
+                if (!candidate.changed) continue;
+                changed++;
+                context.notes.Add("Текстура " + Path.GetFileNameWithoutExtension(candidate.path) + ": " + candidate.width + "×" + candidate.height + " → max " +
+                    Math.Min(candidate.size, Math.Max(candidate.width, candidate.height)) + ", " + (candidate.beforeBytes / 1048576.0).ToString("F2") + " → " +
+                    (candidate.bytes / 1048576.0).ToString("F2") + " MiB, " + candidate.format + ", ошибка " + candidate.error.ToString("F4") +
+                    (candidate.escalated ? " (выше обычного порога — ради лимита)" : "") + ".");
+            }
+            context.notes.Add("Изменено текстур: " + changed + "; защищено/неподдерживаемых: " + protectedCount + "." +
+                (options.textureBudgetOnly ? " Разрешение снижается только пока память текстур выше лимита; сжатие без видимых потерь применяется всегда." : ""));
+            context.notes.Add("Проверка текстур — эвристика по пикселям, не оценка внешнего вида шейдера. Маски, normal maps, linear/HDR и текстуры >4096 автоматически не уменьшаются.");
+        }
+
+        private sealed class Candidate
+        {
+            public string path;
+            public TextureImporter importer;
+            public TextureImporterPlatformSettings original, accepted;
+            public bool originalReadable, mips, counts, changed, escalated;
+            public int width, height, size;
+            public long beforeBytes, bytes;
+            public readonly List<TextureImporterFormat> formats = new List<TextureImporterFormat>();
+            public TextureImporterFormat format;
+            public float error;
+            public Texture2D source;
+            public readonly bool[] exhausted = new bool[2];
+        }
+
+        private enum Step { Accepted, NoGain, Failed }
+
+        // One candidate size: the first format that is smaller and within the error threshold is kept.
+        // Formats that cannot save memory are not imported at all.
+        private static Step TryStep(Candidate c, int size, Color32[] reference, float threshold, float progress)
+        {
+            bool imported = false, passed = false;
+            try
+            {
+                foreach (TextureImporterFormat format in c.formats)
                 {
-                    importer.SetPlatformTextureSettings(originalSettings);
-                    importer.isReadable = originalReadable;
-                    importer.SaveAndReimport();
-                    context.notes.Add("Текстура сохранена без изменений: " + path + " — " + error.Message);
+                    if (Estimate(format, c.width, c.height, size, c.mips) >= c.bytes) continue;
+                    BSLKClubOptimizer.Progress("Проверка " + Path.GetFileNameWithoutExtension(c.path) + " → " + size + " " + format, progress);
+                    TextureImporterPlatformSettings settings = c.importer.GetPlatformTextureSettings("Standalone");
+                    settings.name = "Standalone";
+                    settings.overridden = true;
+                    settings.maxTextureSize = size;
+                    settings.format = format;
+                    settings.crunchedCompression = false;
+                    settings.compressionQuality = 100;
+                    c.importer.SetPlatformTextureSettings(settings);
+                    c.importer.SaveAndReimport();
+                    imported = true;
+                    Texture2D texture = AssetDatabase.LoadAssetAtPath<Texture2D>(c.path);
+                    long bytes = Bytes(texture);
+                    float error = Error(reference, Readback(texture, c.width, c.height), out float damagedFraction);
+                    if (error > threshold || damagedFraction > 0.005f) continue;
+                    passed = true;
+                    if (bytes >= c.bytes) continue;
+                    c.accepted = c.importer.GetPlatformTextureSettings("Standalone");
+                    c.bytes = bytes;
+                    c.size = Math.Min(size, Mathf.NextPowerOfTwo(Math.Max(texture.width, texture.height)));
+                    c.format = format;
+                    c.error = error;
+                    c.changed = true;
+                    imported = false;
+                    return Step.Accepted;
+                }
+                return imported && !passed ? Step.Failed : Step.NoGain;
+            }
+            finally
+            {
+                // Leave the importer in the last accepted state.
+                if (imported)
+                {
+                    c.importer.SetPlatformTextureSettings(c.accepted);
+                    c.importer.SaveAndReimport();
                 }
             }
-            context.notes.Add("Уменьшено текстур: " + changed + "; защищено/неподдерживаемых: " + protectedCount + ".");
-            context.notes.Add("Проверка текстур — эвристика по пикселям, не оценка внешнего вида шейдера. Маски, normal maps, linear/HDR и текстуры >4096 автоматически не уменьшаются.");
+        }
+
+        // Memory of a block-compressed texture at a size limit, to skip imports that cannot save anything.
+        private static long Estimate(TextureImporterFormat format, int width, int height, int size, bool mips)
+        {
+            int max = Math.Max(width, height);
+            if (max > size) { width = Math.Max(1, (int)((long)width * size / max)); height = Math.Max(1, (int)((long)height * size / max)); }
+            int block = format == TextureImporterFormat.DXT1 ? 8 : 16;
+            long total = 0;
+            while (true)
+            {
+                total += (long)((width + 3) / 4) * ((height + 3) / 4) * block;
+                if (!mips || width == 1 && height == 1) return total;
+                width = Math.Max(1, width / 2);
+                height = Math.Max(1, height / 2);
+            }
+        }
+
+        // Budget mode: halve the largest counted textures, one step each per round, until the SDK-counted
+        // texture memory fits. The second round accepts twice the error, and the report says so.
+        private static void ShrinkToBudget(BSLKClubOptimizer.Context context, BSLKClubOptimizer.Options options, List<Candidate> candidates)
+        {
+            long limit = context.limits.TextureBytes, current = BSLKClubOptimizer.TextureBudgetBytes(context.avatar);
+            if (current <= limit) return;
+            long start = current;
+            float[] thresholds = { options.textureError, Math.Min(0.1f, options.textureError * 2) };
+            int reduced = 0;
+            for (int level = 0; level < thresholds.Length && current > limit; level++)
+                for (bool progress = true; progress && current > limit;)
+                {
+                    progress = false;
+                    List<Candidate> round = candidates.Where(x => x.counts && x.source != null && !x.exhausted[level] && x.size / 2 >= options.minimumTextureSize)
+                        .OrderByDescending(x => x.bytes).ToList();
+                    for (int i = 0; i < round.Count && current > limit; i++)
+                    {
+                        Candidate candidate = round[i];
+                        long old = candidate.bytes;
+                        int oldSize = candidate.size;
+                        try
+                        {
+                            Color32[] reference = Readback(candidate.source, candidate.width, candidate.height);
+                            if (TryStep(candidate, candidate.size / 2, reference, thresholds[level], (float)i / round.Count) != Step.Accepted || candidate.size >= oldSize)
+                            {
+                                candidate.exhausted[level] = true;
+                                continue;
+                            }
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception) { candidate.exhausted[0] = candidate.exhausted[1] = true; continue; }
+                        if (oldSize == Mathf.NextPowerOfTwo(Math.Max(candidate.width, candidate.height))) reduced++;
+                        if (level > 0) candidate.escalated = true;
+                        current -= old - candidate.bytes;
+                        progress = true;
+                    }
+                }
+            current = BSLKClubOptimizer.TextureBudgetBytes(context.avatar);
+            context.notes.Add("Память текстур (как в SDK): " + (start / 1048576.0).ToString("F1") + " → " + (current / 1048576.0).ToString("F1") + " MiB при лимите " +
+                BSLKClubInsights.Number(context.limits.textureMiB) + " MiB.");
+            int escalated = candidates.Count(x => x.escalated);
+            if (reduced > 0) context.tradeoffs.Add("Снижено разрешение " + reduced + " текстур ради лимита памяти" + (escalated > 0 ? ", у " + escalated + " — с ошибкой выше обычного порога" : "") + ".");
+            if (current > limit)
+                context.tradeoffs.Add("Лимит памяти текстур не достигнут автоматически: защищённые текстуры, normal maps и маски не уменьшаются, минимум " + options.minimumTextureSize + " px.");
+        }
+
+        private static void Restore(Candidate candidate, BSLKClubOptimizer.Context context, Exception error)
+        {
+            candidate.importer.SetPlatformTextureSettings(candidate.original);
+            candidate.importer.isReadable = candidate.originalReadable;
+            candidate.importer.SaveAndReimport();
+            context.notes.Add("Текстура сохранена без изменений: " + candidate.path + " — " + error.Message);
         }
 
         private static bool IsCompact(TextureFormat format)

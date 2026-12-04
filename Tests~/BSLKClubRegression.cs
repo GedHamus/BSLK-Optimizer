@@ -37,7 +37,13 @@ public static class BSLKClubRegression
             CopyAndOutfit();
             Cancellation();
             AdaptiveTextures();
+            BudgetTextures();
             MergeAndDeduplicate();
+            MergeAcrossItems();
+            AutoSimplifyToLimit();
+            RecreatedFolderKeepsSkinning();
+            LimitsAndBatch();
+            ReplacePrevious();
             Simplification();
             ImportedModel();
             SimplifyAndRestore();
@@ -203,6 +209,11 @@ public static class BSLKClubRegression
         Check(result.avatar.GetComponent<ParticleSystem>().main.maxParticles == 2000, "Club particle limit applied");
         Check(File.ReadAllText(fixture + "/Outfit.controller") == originalController && File.ReadAllText(fixture + "/outfit.anim") == originalClip, "Original controller/clip bytes unchanged");
         Check(AssetDatabase.LoadAssetAtPath<GameObject>(result.folder + "/Club.prefab") != null, "Club prefab persisted");
+        string report = File.ReadAllText(result.folder + "/Report.txt");
+        Check(report.Contains("ИТОГ") && report.Contains("Анимации: новых привязок без цели нет") && report.Contains("ВРЕМЯ ЭТАПОВ") && report.Contains("Копирование ассетов:"),
+            "Report starts with a verdict, checks animation targets and times every stage");
+        Check(report.Contains("Визуальное сравнение") && File.Exists(result.folder + "/Compare.png") && !report.Contains("сравнение: НЕ ВЫПОЛНЕНО"),
+            "Source and copy rendered side by side into Compare.png");
         Check(result.avatar.name == "Wardrobe [BELKA]", "Generated avatar carries the BELKA suffix");
         Check(Directory.GetFiles(result.folder, "HiddenMaterial*").Length == 0 && Directory.GetFiles(result.folder, "WardrobeMaterial*.mat").Length == 1,
             "Materials of deleted clothing are not left in the result folder");
@@ -465,7 +476,7 @@ public static class BSLKClubRegression
         MeshObject(root, "Protected", MakeMaterial("ProtectedMat", protect));
         MeshObject(root, "Dark", MakeMaterial("DarkMat", dark));
         MeshObject(root, "Translucent", MakeMaterial("TranslucentMat", translucent));
-        var options = new BSLKClubOptimizer.Options { minimumTextureSize = 256 };
+        var options = new BSLKClubOptimizer.Options { minimumTextureSize = 256, textureBudgetOnly = false };
         options.protectedTextures.Add(protect);
         string originalMeta = File.ReadAllText(AssetDatabase.GetAssetPath(flat) + ".meta");
         var result = BSLKClubOptimizer.Create(root, options);
@@ -482,5 +493,137 @@ public static class BSLKClubRegression
             "Opaque texture drops its unused alpha (DXT1); a texture with alpha keeps it (" + ((Texture2D)flatCopy).format + ", " + translucentCopy.format + ")");
         Check(flat.width == 1024 && File.ReadAllText(AssetDatabase.GetAssetPath(flat) + ".meta") == originalMeta, "Source texture importer unchanged");
         Object.DestroyImmediate(root); Object.DestroyImmediate(result.avatar);
+    }
+
+    private static void BudgetTextures()
+    {
+        GameObject root = new GameObject("BudgetTextures");
+        var textures = new[] { MakeTexture("BudgetA", false), MakeTexture("BudgetB", false), MakeTexture("BudgetC", false) };
+        for (int i = 0; i < textures.Length; i++) MeshObject(root, "Part" + i, MakeMaterial("BudgetMat" + i, textures[i]));
+        // Within the default 150 MiB nothing is downscaled, but the opaque textures still get DXT1.
+        // Identical test pixels would merge into one file first; keep the three textures apart.
+        var roomy = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { mergeTextures = false });
+        var copies = Enumerable.Range(0, 3).Select(i => (Texture2D)roomy.avatar.transform.Find("Part" + i).GetComponent<MeshRenderer>().sharedMaterial.mainTexture).ToList();
+        Check(copies.All(t => t.width == 1024 && t.format == TextureFormat.DXT1), "Budget mode under the limit: compressed, resolution kept");
+        Object.DestroyImmediate(roomy.avatar);
+        // 3 × 0.5 MiB of DXT1 against a 1 MiB limit: exactly two textures are halved, the third keeps 1024.
+        var tight = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { mergeTextures = false, limits = new BSLKClubLimits { textureMiB = 1 } });
+        copies = Enumerable.Range(0, 3).Select(i => (Texture2D)tight.avatar.transform.Find("Part" + i).GetComponent<MeshRenderer>().sharedMaterial.mainTexture).ToList();
+        Check(copies.Count(t => t.width == 512) == 2 && copies.Count(t => t.width == 1024) == 1 && BSLKClubOptimizer.TextureBudgetBytes(tight.avatar) <= 1048576,
+            "Budget mode over the limit: only as many textures halved as needed (" + string.Join(", ", copies.Select(t => t.width)) + ")");
+        Check(File.ReadAllText(tight.folder + "/Report.txt").Contains("Снижено разрешение 2 текстур ради лимита памяти"), "Report lists the resolution given up for the limit");
+        Object.DestroyImmediate(root); Object.DestroyImmediate(tight.avatar);
+    }
+
+    private static void MergeAcrossItems()
+    {
+        var root = new GameObject("Items");
+        var hips = new GameObject("Hips").transform; hips.SetParent(root.transform);
+        foreach (string item in new[] { "Shirt", "Pants", "Veil" })
+        {
+            var top = new GameObject(item).transform; top.SetParent(root.transform);
+            Material material = MakeMaterial(item + "Mat");
+            // Different colors, or material dedupe would collapse the two opaque slots into one.
+            material.color = item == "Shirt" ? Color.red : Color.blue;
+            // A shader whose own queue is Transparent: Standard resets a hand-set queue in opaque mode.
+            if (item == "Veil") material.shader = Shader.Find("Unlit/Transparent");
+            Skin(top, item + "Mesh", MakeSkin(item + "Skin", 2, hips), hips, material);
+        }
+        var result = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { optimizeTextures = false });
+        SkinnedMeshRenderer[] skins = result.avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+        SkinnedMeshRenderer veil = result.avatar.transform.Find("Veil/VeilMesh").GetComponent<SkinnedMeshRenderer>();
+        Check(skins.Length == 2 && veil != null && veil.sharedMaterials.Length == 1 && skins.First(s => s != veil).sharedMaterials.Length == 2 &&
+            BSLKClubGeometry.TriangleCount(skins.First(s => s != veil).sharedMesh) == 8,
+            "Always-visible opaque meshes of different items share one renderer; the transparent one stays apart: " +
+            string.Join(", ", skins.Select(s => s.name + "=" + s.sharedMaterials.Length + "/" + BSLKClubGeometry.TriangleCount(s.sharedMesh))));
+        Check(root.GetComponentsInChildren<SkinnedMeshRenderer>(true).Length == 3, "Source renderers unchanged");
+        Object.DestroyImmediate(root); Object.DestroyImmediate(result.avatar);
+    }
+
+    private static void AutoSimplifyToLimit()
+    {
+        var root = new GameObject("Dense");
+        GameObject ring = MeshObject(root, "Ring", MakeMaterial("RingMat")), dress = MeshObject(root, "Dress", MakeMaterial("DressMat"));
+        Mesh ringMesh = MakeGrid(20), dressMesh = MakeGrid(20);
+        AssetDatabase.CreateAsset(ringMesh, fixture + "/ring.asset"); AssetDatabase.CreateAsset(dressMesh, fixture + "/dress.asset");
+        ring.GetComponent<MeshFilter>().sharedMesh = ringMesh; dress.GetComponent<MeshFilter>().sharedMesh = dressMesh;
+        ring.transform.localScale = Vector3.one * 0.02f;
+        var result = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { optimizeTextures = false, limits = new BSLKClubLimits { triangles = 1000 } });
+        Mesh ringCopy = result.avatar.transform.Find("Ring").GetComponent<MeshFilter>().sharedMesh, dressCopy = result.avatar.transform.Find("Dress").GetComponent<MeshFilter>().sharedMesh;
+        int ringAfter = BSLKClubGeometry.TriangleCount(ringCopy), dressAfter = BSLKClubGeometry.TriangleCount(dressCopy);
+        Check(ringAfter < dressAfter && ringAfter + dressAfter <= 1050 && BSLKClubGeometry.TriangleCount(ringMesh) == 800,
+            "Automatic simplification cuts the densest mesh first and reaches the limit: ring " + ringAfter + ", dress " + dressAfter);
+        AssetImporter importer = AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(ringCopy));
+        Check(importer.userData.StartsWith(BSLKClubAutoSimplify.OriginalMarker) && File.ReadAllText(result.folder + "/Report.txt").Contains("Упрощена геометрия"),
+            "Simplified copy remembers its unsimplified mesh; the report names the trade-off");
+        Object.DestroyImmediate(root); Object.DestroyImmediate(result.avatar);
+    }
+
+    // A result folder deleted and created again at the same path: Unity remembers the old assets there,
+    // and a refresh reloaded meshes edited after CreateAsset from disk (bones cut, bindposes not).
+    private static void RecreatedFolderKeepsSkinning()
+    {
+        var root = new GameObject("Recreated");
+        var bones = new List<Transform>();
+        for (int i = 0; i < 6; i++)
+        {
+            var bone = new GameObject("Bone" + i).transform;
+            bone.SetParent(i == 0 ? root.transform : bones[0]);
+            bones.Add(bone);
+        }
+        foreach (string item in new[] { "Hair", "Boots" })
+        {
+            var mesh = new Mesh { name = item + "Bones" };
+            mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up, Vector3.one };
+            mesh.triangles = new[] { 0, 2, 1, 1, 2, 3 };
+            mesh.boneWeights = Enumerable.Repeat(new BoneWeight { boneIndex0 = 1, weight0 = 1 }, 4).ToArray();
+            mesh.bindposes = bones.Select(b => b.worldToLocalMatrix).ToArray();
+            AssetDatabase.CreateAsset(mesh, fixture + "/" + mesh.name + ".asset");
+            var go = new GameObject(item); go.transform.SetParent(root.transform);
+            var renderer = go.AddComponent<SkinnedMeshRenderer>();
+            renderer.sharedMesh = mesh; renderer.bones = bones.ToArray(); renderer.rootBone = bones[0];
+            Material material = MakeMaterial(item + "BonesMat");
+            material.color = item == "Hair" ? Color.red : Color.blue;
+            renderer.sharedMaterial = material;
+        }
+        var options = new BSLKClubOptimizer.Options { optimizeTextures = false, compareViews = false, mergeAcrossItems = false };
+        var first = BSLKClubOptimizer.Create(root, options);
+        Object.DestroyImmediate(first.avatar);
+        AssetDatabase.DeleteAsset(first.folder);
+        var second = BSLKClubOptimizer.Create(root, options);
+        AssetDatabase.Refresh();
+        SkinnedMeshRenderer[] skins = second.avatar.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+        Check(second.folder == first.folder && skins.Length == 2 && skins.All(s => s.bones.Length == 2 && s.sharedMesh.bindposes.Length == 2) &&
+            File.ReadAllText(second.folder + "/Report.txt").Contains("Скиннинг: у всех мешей кости совпадают"),
+            "Result recreated in a deleted folder keeps unused bones removed from both renderer and mesh: " +
+            string.Join(", ", skins.Select(s => s.name + " " + s.bones.Length + "/" + s.sharedMesh.bindposes.Length)));
+        Object.DestroyImmediate(root); Object.DestroyImmediate(second.avatar);
+    }
+
+    private static void LimitsAndBatch()
+    {
+        var root = new GameObject("BatchAvatar");
+        MeshObject(root, "Part", MakeMaterial("BatchMat"));
+        Check(BSLKClubOptimizer.Analyze(root, new BSLKClubLimits { triangles = 1000, slots = 7 }).Contains("Material Slots: 1 / 7"), "Analysis uses the chosen limit profile");
+        string summary = BSLKClubBatch.RunJson("{\"avatar\":\"BatchAvatar\",\"optimizeTextures\":false,\"compareViews\":false,\"limits\":{\"name\":\"Event\",\"triangles\":2000}}");
+        GameObject copy = GameObject.Find("BatchAvatar [BELKA]");
+        Check(summary.Contains("\"success\":true") && copy != null && File.ReadAllText(Path.GetDirectoryName(AssetDatabase.GetAssetPath(
+            PrefabUtility.GetCorrespondingObjectFromSource(copy))) + "/Report.txt").Contains("Профиль лимитов: Event"), "Batch entry runs the optimizer from JSON: " + summary);
+        Object.DestroyImmediate(root); Object.DestroyImmediate(copy);
+    }
+
+    private static void ReplacePrevious()
+    {
+        var root = new GameObject("ReplaceAvatar");
+        MeshObject(root, "Part", MakeMaterial("ReplaceMat"));
+        UnityEditor.SceneManagement.EditorSceneManager.SaveScene(UnityEngine.SceneManagement.SceneManager.GetActiveScene(), fixture + "/Replace.unity");
+        var options = new BSLKClubOptimizer.Options { optimizeTextures = false, compareViews = false, replacePrevious = true };
+        var first = BSLKClubOptimizer.Create(root, options);
+        var second = BSLKClubOptimizer.Create(root, options);
+        Check(first.avatar == null && !AssetDatabase.IsValidFolder(first.folder) && AssetDatabase.IsValidFolder(second.folder) && second.avatar != null,
+            "A new run replaces the previous copy of the same source (old folder to the trash)");
+        var keep = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { optimizeTextures = false, compareViews = false });
+        Check(AssetDatabase.IsValidFolder(second.folder) && second.avatar != null, "Without the option earlier copies stay");
+        Object.DestroyImmediate(root); Object.DestroyImmediate(second.avatar); Object.DestroyImmediate(keep.avatar);
     }
 }

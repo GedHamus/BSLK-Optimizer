@@ -62,6 +62,18 @@ public static class BSLKClubSdkRegression
             var ignored = new GameObject("Ignored"); ignored.transform.SetParent(boneRoot.transform); ignored.SetActive(false);
             var physBone = boneRoot.AddComponent<VRCPhysBone>(); physBone.rootTransform = boneRoot.transform;
             physBone.ignoreTransforms.Add(ignored.transform);
+            // The worn hair mesh is skinned to the chain, so its PhysBone stays.
+            Skinned("HairMesh", root.transform, boneChild.transform, true);
+            // Ears of a removed outfit: their chain moves only the deleted mesh, so the PhysBone goes.
+            var earBone = new GameObject("EarBone"); earBone.transform.SetParent(root.transform);
+            Skinned("Ears", root.transform, earBone.transform, false);
+            var earPhysBone = earBone.AddComponent<VRCPhysBone>();
+            // A chain that never moved a mesh (remote/lock gadgets) and one with a parameter are kept.
+            var gadget = new GameObject("Gadget"); gadget.transform.SetParent(root.transform);
+            gadget.AddComponent<VRCPhysBone>();
+            var tailBone = new GameObject("TailBone"); tailBone.transform.SetParent(root.transform);
+            Skinned("Tail", root.transform, tailBone.transform, false);
+            tailBone.AddComponent<VRCPhysBone>().parameter = "Tail";
             var collider = root.AddComponent<VRCPhysBoneCollider>();
             physBone.colliders.Clear();
             physBone.colliders.Add(collider); physBone.colliders.Add(null); physBone.colliders.Add(collider);
@@ -105,7 +117,11 @@ public static class BSLKClubSdkRegression
                 (string)pipelineType.GetField("blueprintId").GetValue(pipeline) != "avtr_00000000-0000-0000-0000-000000000000")
                 throw new Exception("Club copy must not keep the source blueprint ID; the source must keep it");
             Debug.Log("PASS: Club copy uploads as a new avatar (blueprint ID reset, source unchanged)");
-            var copiedBone = result.avatar.GetComponentInChildren<VRCPhysBone>();
+            if (result.avatar.transform.Find("EarBone").GetComponent<VRCPhysBone>() != null || earPhysBone == null ||
+                result.avatar.transform.Find("Gadget").GetComponent<VRCPhysBone>() == null || result.avatar.transform.Find("TailBone").GetComponent<VRCPhysBone>() == null)
+                throw new Exception("Orphan PhysBone of removed clothing kept, a used one dropped, or the source changed");
+            Debug.Log("PASS: PhysBone of removed clothing is dropped; worn, gadget and parameter chains stay");
+            var copiedBone = result.avatar.transform.Find("Hair").GetComponent<VRCPhysBone>();
             if (copiedBone.colliders.Count != 1 || physBone.colliders.Count != 3) throw new Exception("PhysBone cleanup/isolation failed");
             if (copiedBone.ignoreTransforms.Count != 0 || physBone.ignoreTransforms.Count != 1) throw new Exception("Missing ignoreTransforms entry left behind");
             var copiedBody = result.avatar.transform.Find("Body").GetComponent<SkinnedMeshRenderer>();
@@ -140,7 +156,7 @@ public static class BSLKClubSdkRegression
             var stripOptions = new BSLKClubOptimizer.Options { optimizeTextures = false };
             stripOptions.stripColliders.UnionWith(suggested);
             var stripped = BSLKClubOptimizer.Create(root, stripOptions);
-            if (stripped.avatar.GetComponentInChildren<VRCPhysBone>().colliders.Count != 0 || physBone.colliders.Count != 3)
+            if (stripped.avatar.transform.Find("Hair").GetComponent<VRCPhysBone>().colliders.Count != 0 || physBone.colliders.Count != 3)
                 throw new Exception("Selected PhysBone colliders were not stripped from the copy only");
 
             // Build check: VRCFury processes a temporary clone; the result itself keeps its components.
@@ -150,6 +166,30 @@ public static class BSLKClubSdkRegression
                 throw new Exception("Build check changed the result or left a clone behind");
             Debug.Log("BUILD CHECK:\n" + built);
             Object.DestroyImmediate(stripped.avatar);
+
+            // Over the collision limit the shortest colliding chain loses its colliders automatically.
+            var strict = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { optimizeTextures = false, compareViews = false, limits = new BSLKClubLimits { collisions = 0 } });
+            if (strict.avatar.transform.Find("Hair").GetComponent<VRCPhysBone>().colliders.Count != 0 || physBone.colliders.Count != 3 ||
+                !File.ReadAllText(strict.folder + "/Report.txt").Contains("Отключены коллизии"))
+                throw new Exception("Automatic collision limit did not strip the copy's colliders");
+            Debug.Log("PASS: Over the collision limit, colliders of the shortest chain are dropped automatically and reported");
+            Object.DestroyImmediate(strict.avatar);
+
+            // Build plugins first: VRCFury bakes on the copy, and a plugin's in-memory controller is saved into the result.
+            var marker = new GameObject(InMemoryController.Marker); marker.transform.SetParent(root.transform);
+            var baked = BSLKClubOptimizer.Create(root, new BSLKClubOptimizer.Options { optimizeTextures = false, compareViews = false, bake = BSLKClubOptimizer.BakeMode.Always });
+            Object.DestroyImmediate(marker);
+            var fx = baked.avatar.GetComponent<VRCAvatarDescriptor>().baseAnimationLayers.First(l => l.type == VRCAvatarDescriptor.AnimLayerType.FX).animatorController as AnimatorController;
+            string[] outside = AssetDatabase.GetDependencies(baked.folder + "/Club.prefab", true)
+                .Where(path => path.StartsWith("Packages/com.vrcfury.temp", StringComparison.Ordinal) || path.StartsWith("Assets/", StringComparison.Ordinal) && !path.StartsWith(baked.folder + "/", StringComparison.Ordinal)).ToArray();
+            if (baked.avatar.GetComponents(furyType).Length != 0 || root.GetComponents(furyType).Length != 5 || fx == null ||
+                !AssetDatabase.GetAssetPath(fx).StartsWith(baked.folder + "/", StringComparison.Ordinal) || fx.layers.All(l => l.name != InMemoryController.Layer) || outside.Length != 0)
+                throw new Exception("Bake failed: VRCFury left, generated controller not persisted, or outside references: " + string.Join(", ", outside));
+            var generatedState = fx.layers.First(l => l.name == InMemoryController.Layer).stateMachine.states[0].state;
+            if (!EditorUtility.IsPersistent(generatedState) || !(generatedState.motion is AnimationClip generatedClip) || !EditorUtility.IsPersistent(generatedClip))
+                throw new Exception("Generated state machine or clip was not saved with the controller");
+            Debug.Log("PASS: Build plugins run on the copy first; generated in-memory controller saved into the result, no temp references");
+            Object.DestroyImmediate(baked.avatar);
             Debug.Log("BSLK SDK REGRESSION PASSED: real SDK stats, PhysBone links, chain and collision plan, menu cleanup, VRCFury toggles/SPS/missing targets, script icons, build check, source isolation");
             File.WriteAllText("sdk-test-results.txt", "PASSED: SDK integration, PhysBone, expression menus, VRCFury toggles/SPS");
             Object.DestroyImmediate(root); Object.DestroyImmediate(result.avatar);
@@ -187,8 +227,49 @@ public static class BSLKClubSdkRegression
         return toggle;
     }
 
+    // A one-triangle mesh fully weighted to a single bone.
+    private static SkinnedMeshRenderer Skinned(string name, Transform parent, Transform bone, bool active)
+    {
+        var mesh = new Mesh { vertices = new[] { Vector3.zero, Vector3.right, Vector3.up }, triangles = new[] { 0, 1, 2 } };
+        mesh.boneWeights = new[] { new BoneWeight { weight0 = 1 }, new BoneWeight { weight0 = 1 }, new BoneWeight { weight0 = 1 } };
+        mesh.bindposes = new[] { bone.worldToLocalMatrix * parent.localToWorldMatrix };
+        var gameObject = new GameObject(name);
+        gameObject.transform.SetParent(parent);
+        var renderer = gameObject.AddComponent<SkinnedMeshRenderer>();
+        renderer.sharedMesh = mesh;
+        renderer.bones = new[] { bone };
+        renderer.sharedMaterial = new Material(Shader.Find("Standard"));
+        gameObject.SetActive(active);
+        return renderer;
+    }
+
     private static Type FindType(string name)
     {
         return AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(name, false)).FirstOrDefault(t => t != null);
+    }
+}
+
+// A stand-in for NDMF-style plugins that leave their output in memory: on avatars with the marker it
+// replaces the FX controller with a controller that exists only in memory.
+public class InMemoryController : VRC.SDKBase.Editor.BuildPipeline.IVRCSDKPreprocessAvatarCallback
+{
+    public const string Marker = "InMemoryControllerMarker", Layer = "Generated";
+    public int callbackOrder { get { return 100; } }
+
+    public bool OnPreprocessAvatar(GameObject avatar)
+    {
+        Transform marker = avatar.transform.Find(Marker);
+        if (marker == null) return true;
+        var controller = new AnimatorController { name = "GeneratedFX" };
+        controller.AddLayer(Layer);
+        var clip = new AnimationClip { name = "GeneratedClip" };
+        AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve(Marker, typeof(GameObject), "m_IsActive"), AnimationCurve.Constant(0, 1, 1));
+        controller.layers[0].stateMachine.AddState("On").motion = clip;
+        var descriptor = avatar.GetComponent<VRCAvatarDescriptor>();
+        var layers = descriptor.baseAnimationLayers;
+        for (int i = 0; i < layers.Length; i++)
+            if (layers[i].type == VRCAvatarDescriptor.AnimLayerType.FX) { layers[i].animatorController = controller; layers[i].isDefault = false; }
+        descriptor.baseAnimationLayers = layers;
+        return true;
     }
 }

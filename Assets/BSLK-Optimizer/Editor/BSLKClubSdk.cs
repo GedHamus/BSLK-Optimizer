@@ -35,15 +35,50 @@ namespace BSLK.Optimizer
             throw new MissingMemberException(instance.GetType().FullName, name);
         }
 
+        private static MethodInfo PreprocessMethod()
+        {
+            Type callbacks = FindType("VRC.SDKBase.Editor.BuildPipeline.VRCBuildPipelineCallbacks");
+            return callbacks?.GetMethod("OnPreprocessAvatar", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(GameObject) }, null);
+        }
+
+        // Build-time components this tool does not interpret itself: anything marked IEditorOnly by the
+        // SDK convention (Modular Avatar, NDMF plugins, Avatar Optimizer...) except VRCFury, which the
+        // club pipeline reads directly, and the SDK's own components.
+        internal static bool NeedsBake(GameObject avatar)
+        {
+            foreach (Component component in avatar.GetComponentsInChildren<Component>(true))
+            {
+                if (component == null) continue;
+                Type type = component.GetType();
+                string space = type.Namespace ?? "";
+                if (space.StartsWith("VF", StringComparison.Ordinal) || space.StartsWith("VRC", StringComparison.Ordinal)) continue;
+                if (space.StartsWith("nadena.dev", StringComparison.Ordinal) || type.GetInterfaces().Any(i => i.FullName == "VRC.SDKBase.IEditorOnly")) return true;
+            }
+            return false;
+        }
+
+        // Runs the upload preprocessors on the club copy itself, before it is optimized, so the result is
+        // what VRChat would receive: the build components are gone and their output is plain data.
+        internal static void Bake(BSLKClubOptimizer.Context c)
+        {
+            MethodInfo preprocess = PreprocessMethod();
+            if (preprocess == null) throw new InvalidOperationException("Для запуска build-плагинов нужен VRChat SDK.");
+            bool success;
+            try { success = (bool)preprocess.Invoke(null, new object[] { c.avatar }); }
+            catch (TargetInvocationException e) { throw new InvalidOperationException("Build-плагин завершился ошибкой: " + e.InnerException?.Message, e.InnerException); }
+            if (!success) throw new InvalidOperationException("Сборка остановлена одним из build-плагинов. Подробности в консоли Unity.");
+            c.baked = true;
+            c.notes.Add("Build-плагины (Modular Avatar/NDMF, VRCFury и др.) выполнены на копии до оптимизации, как при загрузке: в копии больше нет их компонентов, оптимизирован итоговый аватар.");
+        }
+
         // Runs the same preprocess callbacks as an upload (VRCFury, d4rkAvatarOptimizer, Modular
         // Avatar...) on a temporary clone, like VRCFury's "Build a Test Copy", and analyzes the output.
         // The clone is always destroyed; the avatar itself is not processed.
-        internal static bool TryAnalyzeBuilt(GameObject avatar, out string report, out string reason)
+        internal static bool TryAnalyzeBuilt(GameObject avatar, out string report, out string reason, BSLKClubLimits limits = null)
         {
             report = null;
             reason = "";
-            Type callbacks = FindType("VRC.SDKBase.Editor.BuildPipeline.VRCBuildPipelineCallbacks");
-            MethodInfo preprocess = callbacks?.GetMethod("OnPreprocessAvatar", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(GameObject) }, null);
+            MethodInfo preprocess = PreprocessMethod();
             if (preprocess == null)
             {
                 reason = "VRChat SDK не установлен или эта версия API сборки не поддерживается.";
@@ -60,8 +95,8 @@ namespace BSLK.Optimizer
                     return false;
                 }
                 // Build plugins have already run, so the "check after build components" hint does not apply.
-                string analysis = string.Join("\n", BSLKClubOptimizer.Analyze(clone).Split('\n').Where(line => !line.StartsWith("Есть сборочные компоненты", StringComparison.Ordinal)));
-                report = analysis + "\nКТО ЗАНИМАЕТ ЛИМИТЫ (ПОСЛЕ СБОРКИ)\n" + BSLKClubInsights.Format(BSLKClubInsights.Collect(clone));
+                string analysis = string.Join("\n", BSLKClubOptimizer.Analyze(clone, limits).Split('\n').Where(line => !line.StartsWith("Есть сборочные компоненты", StringComparison.Ordinal)));
+                report = analysis + "\nКТО ЗАНИМАЕТ ЛИМИТЫ (ПОСЛЕ СБОРКИ)\n" + BSLKClubInsights.Format(BSLKClubInsights.Collect(clone, 8, limits));
                 return true;
             }
             catch (Exception e)

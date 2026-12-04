@@ -19,22 +19,38 @@ namespace BSLK.Optimizer
         public const int SlotLimit = 50, ParticleLimit = 2000, CollisionLimit = 1500;
         public const long TextureLimit = 150L * 1024 * 1024;
 
+        // Build plugins (NDMF/Modular Avatar, VRCFury...) run on the copy before optimizing. Auto: only when
+        // the avatar has build components this tool does not understand itself (VRCFury it does).
+        public enum BakeMode { Auto, Always, Never }
+
         public sealed class Options
         {
             public bool singleOutfit = true;
             public bool optimizeTextures = true;
+            // Resolution is lowered only while the texture budget is exceeded; compression is always tried.
+            public bool textureBudgetOnly = true;
             public bool limitParticles = true;
             public int minimumTextureSize = 512;
             public float textureError = 0.02f;
             public bool mergeTextures = true;
             public bool mergeMaterials = true;
             public bool mergeMeshes = true;
+            // Always-visible opaque meshes of different items share one renderer too.
+            public bool mergeAcrossItems = true;
             public bool removeUnusedShapesAndBones = true;
             public bool keepMmdShapes = true;
             // Off by default: cutting the body is opt-in, it changes how the avatar looks with clothing removed.
             public bool removeHiddenBody = false;
             // Worn clothing that still has a menu toggle counts as cover; taking it off in game shows a gap.
             public bool hiddenUnderToggledClothing = true;
+            // Only when still above the limit: densest meshes are simplified, colliders of the shortest chains dropped.
+            public bool autoSimplify = true;
+            public bool autoCollisions = true;
+            public bool compareViews = true;
+            // Earlier results of the same source go to the trash after a successful run.
+            public bool replacePrevious = false;
+            public BakeMode bake = BakeMode.Auto;
+            public BSLKClubLimits limits = new BSLKClubLimits();
             // PhysBones whose colliders are dropped: "path#index" keys from BSLKClubInsights.PhysBones.
             public readonly HashSet<string> stripColliders = new HashSet<string>();
             public System.Threading.CancellationToken cancellationToken;
@@ -63,6 +79,28 @@ namespace BSLK.Optimizer
             public readonly HashSet<AnimationClip> modifiedClips = new HashSet<AnimationClip>();
             // Copy transform -> source transform, matched right after cloning (names may repeat).
             public readonly Dictionary<Transform, Transform> sources = new Dictionary<Transform, Transform>();
+            // Paths of objects whose orphaned PhysBone component was removed.
+            public readonly HashSet<string> removedPhysBones = new HashSet<string>();
+            public BSLKClubLimits limits = new BSLKClubLimits();
+            // Build plugins already ran on the copy: their in-memory outputs belong to it alone.
+            public bool baked;
+            // Build outputs saved in place (not copied), remapped like the copies.
+            public readonly List<Object> persisted = new List<Object>();
+            // Result assets kept although the prefab does not use them (originals of simplified meshes).
+            public readonly HashSet<string> keepPaths = new HashSet<string>();
+            public readonly List<string> timings = new List<string>();
+            // Quality given up to meet a limit, listed separately in the report.
+            public readonly List<string> tradeoffs = new List<string>();
+            public readonly List<string> checks = new List<string>();
+        }
+
+        // One pipeline stage, timed for the report.
+        private static void Step(Context c, string name, Action action)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Progress(name, 0);
+            action();
+            c.timings.Add(name + ": " + watch.Elapsed.TotalSeconds.ToString("F1") + " с");
         }
 
         public static Result Create(GameObject source, Options options)
@@ -79,8 +117,12 @@ namespace BSLK.Optimizer
             if (options.minimumTextureSize < 32 || options.textureError <= 0 || options.textureError > 0.1f)
                 throw new ArgumentOutOfRangeException(nameof(options), "Неверные настройки качества текстур.");
 
-            Context context = new Context();
-            string before = Analyze(source);
+            if (options.limits == null) options.limits = new BSLKClubLimits();
+            options.limits.Sanitize();
+            Context context = new Context { limits = options.limits };
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            string before = Analyze(source, context.limits);
+            HashSet<string> brokenBefore = BSLKClubVerify.BrokenBindings(source);
             try
             {
                 if (!AssetDatabase.IsValidFolder(OutputRoot))
@@ -98,60 +140,98 @@ namespace BSLK.Optimizer
                 if (copied.Length == originals.Length)
                     for (int i = 0; i < copied.Length; i++) context.sources[copied[i]] = originals[i];
                 options.cancellationToken.ThrowIfCancellationRequested();
+                BSLKClubLimits limits = context.limits;
 
+                // Build plugins first, as on upload: everything below then sees the avatar VRChat would get.
+                if (options.bake == BakeMode.Always || options.bake == BakeMode.Auto && BSLKClubSdk.NeedsBake(context.avatar))
+                    Step(context, "Сборка build-плагинов", () => BSLKClubSdk.Bake(context));
                 // Copy references before modifying anything: includes animation material swaps and SDK assets.
-                CopyAssetGraph(context);
+                Step(context, "Копирование ассетов", () => CopyAssetGraph(context));
                 RemoveForbidden(context);
                 if (options.singleOutfit)
+                    Step(context, "Один образ", () =>
+                    {
+                        CaptureOutfit(context);
+                        BSLKClubAnimation.FreezeBuildToggles(context);
+                        RemoveDisabled(context);
+                        FreezeClips(context);
+                        BSLKClubAnimation.PruneEmptyLayersAndMenus(context);
+                    });
+                Step(context, "Очистка", () =>
                 {
-                    CaptureOutfit(context);
-                    BSLKClubAnimation.FreezeBuildToggles(context);
-                    RemoveDisabled(context);
-                    FreezeClips(context);
-                    BSLKClubAnimation.PruneEmptyLayersAndMenus(context);
-                }
-                BSLKOptimizer.RemoveMissingScripts(context.avatar);
-                BSLKOptimizer.RemoveLights(context.avatar);
-                BSLKOptimizer.RemoveCamerasAndAudioListeners(context.avatar);
-                BSLKOptimizer.RemoveReflectionProbes(context.avatar);
-                BSLKOptimizer.RemoveEmptyMaterialSlots(context.avatar);
-                CleanPhysBoneLinks(context);
-                if (options.limitParticles) LimitParticles(context);
-                // Duplicate textures first: materials that differ only by duplicate files then merge too.
-                if (options.mergeTextures) BSLKClubMaterials.MergeDuplicateTextures(context, options.protectedTextures);
-                if (options.mergeMaterials) BSLKClubMaterials.MergeIdenticalMaterials(context);
+                    BSLKOptimizer.RemoveMissingScripts(context.avatar);
+                    BSLKOptimizer.RemoveLights(context.avatar);
+                    BSLKOptimizer.RemoveCamerasAndAudioListeners(context.avatar);
+                    BSLKOptimizer.RemoveReflectionProbes(context.avatar);
+                    BSLKOptimizer.RemoveEmptyMaterialSlots(context.avatar);
+                    CleanPhysBoneLinks(context);
+                    if (options.limitParticles) LimitParticles(context);
+                });
+                Step(context, "Одинаковые текстуры и материалы", () =>
+                {
+                    // Duplicate textures first: materials that differ only by duplicate files then merge too.
+                    if (options.mergeTextures) BSLKClubMaterials.MergeDuplicateTextures(context, options.protectedTextures);
+                    if (options.mergeMaterials) BSLKClubMaterials.MergeIdenticalMaterials(context);
+                });
                 HashSet<Renderer> locked = LockedRenderers(context, out HashSet<Renderer> toggleable);
                 // Body under worn clothing is cut only when deleting disabled items was not enough.
-                if (options.removeHiddenBody && TriangleTotal(context.avatar) > TriangleLimit)
-                    BSLKClubOcclusion.RemoveHiddenTriangles(context.avatar, BSLKClubOcclusion.DetectBodies(context.avatar),
+                if (options.removeHiddenBody && TriangleTotal(context.avatar) > limits.triangles)
+                    Step(context, "Скрытое тело", () => BSLKClubOcclusion.RemoveHiddenTriangles(context.avatar, BSLKClubOcclusion.DetectBodies(context.avatar),
                         renderer => options.hiddenUnderToggledClothing || !toggleable.Contains(renderer),
                         mesh => SaveMesh(context, mesh), context.notes,
-                        LiveShapes(context.avatar, context.copies.Values.OfType<AnimationClip>().Distinct(), options.hiddenUnderToggledClothing));
-                if (options.mergeMeshes) BSLKClubGeometry.MergeClothing(context.avatar, locked, ClubClips(context), mesh => SaveMesh(context, mesh), context.notes);
+                        LiveShapes(context.avatar, context.copies.Values.OfType<AnimationClip>().Distinct(), options.hiddenUnderToggledClothing)));
+                if (options.mergeMeshes)
+                    Step(context, "Объединение мешей", () =>
+                    {
+                        BSLKClubGeometry.MergeClothing(context.avatar, locked, null, ClubClips(context), mesh => SaveMesh(context, mesh), context.notes);
+                        if (!options.mergeAcrossItems) return;
+                        HashSet<Renderer> stillLocked = LockedRenderers(context, out HashSet<Renderer> hideable);
+                        BSLKClubGeometry.MergeClothing(context.avatar, stillLocked, hideable, ClubClips(context), mesh => SaveMesh(context, mesh), context.notes);
+                    });
                 if (options.mergeMaterials)
-                    context.notes.Add("Объединено слотов с одинаковым материалом: " + BSLKClubGeometry.MergeDuplicateSlots(context.avatar, locked, mesh => SaveMesh(context, mesh)) + ".");
-                if (options.removeUnusedShapesAndBones) RemoveUnusedShapesAndBones(context, options);
+                    context.notes.Add("Объединено слотов с одинаковым материалом: " + BSLKClubGeometry.MergeDuplicateSlots(context.avatar, LockedRenderers(context, out _), mesh => SaveMesh(context, mesh)) + ".");
+                if (options.removeUnusedShapesAndBones) Step(context, "Blend shapes и кости", () => RemoveUnusedShapesAndBones(context, options));
+                if (options.autoSimplify && TriangleTotal(context.avatar) > limits.triangles)
+                    Step(context, "Автоупрощение", () => BSLKClubAutoSimplify.Run(context, limits.triangles));
                 StripColliders(context, options.stripColliders);
-                if (options.optimizeTextures) BSLKClubTextures.Optimize(context, options);
+                if (options.autoCollisions) Step(context, "PhysBone-коллизии", () => AutoCollisions(context));
+                if (options.optimizeTextures) Step(context, "Текстуры", () => BSLKClubTextures.Optimize(context, options));
                 RestoreReadability(context);
 
                 // Persist all data to a prefab; a successful result never relies on transient mesh instances.
-                foreach (string path in context.copiedPaths)
-                {
-                    Object asset = AssetDatabase.LoadMainAssetAtPath(path);
-                    if (asset != null) AssetDatabase.SaveAssetIfDirty(asset);
-                }
                 string prefabPath = context.folder + "/Club.prefab";
-                if (PrefabUtility.SaveAsPrefabAssetAndConnect(context.avatar, prefabPath, InteractionMode.AutomatedAction) == null)
-                    throw new InvalidOperationException("Не удалось сохранить клубный prefab.");
-                Undo.RegisterCreatedObjectUndo(context.avatar, "Создать клубный аватар");
-                RemoveUnusedCopies(context, prefabPath);
+                Step(context, "Сохранение", () =>
+                {
+                    foreach (string path in context.copiedPaths)
+                    {
+                        Object asset = AssetDatabase.LoadMainAssetAtPath(path);
+                        if (asset != null) AssetDatabase.SaveAssetIfDirty(asset);
+                    }
+                    if (PrefabUtility.SaveAsPrefabAssetAndConnect(context.avatar, prefabPath, InteractionMode.AutomatedAction) == null)
+                        throw new InvalidOperationException("Не удалось сохранить клубный prefab.");
+                    Undo.RegisterCreatedObjectUndo(context.avatar, "Создать клубный аватар");
+                    RemoveUnusedCopies(context, prefabPath);
+                });
+                Step(context, "Проверка результата", () =>
+                {
+                    BSLKClubVerify.ReportBindings(context, brokenBefore);
+                    BSLKClubVerify.ReportSkinning(context, source);
+                    if (options.compareViews) BSLKClubVerify.CompareViews(context, source);
+                });
+                if (options.replacePrevious) BSLKClubCache.ReplacePrevious(context, source);
+                BSLKClubCache.WriteMarker(context, source);
                 context.notes.Add("Исходный аватар не изменён. Копия и её ассеты: " + context.folder);
                 context.notes.Add("Сравните исходник и Club, включая лицо, одежду и мимику. Перед загрузкой проверьте итог в VRChat SDK.");
+                context.timings.Add("Всего: " + clock.Elapsed.TotalSeconds.ToString("F1") + " с");
+                string after = Analyze(context.avatar, limits);
                 string report = "BSLK Optimizer " + BSLKOptimizer.Version + " • по любым вопросам пишите " + BSLKOptimizer.Contact +
-                    " • Discord BELKA&STRELKA: " + BSLKOptimizer.Discord + "\n\nДО\n" + before + "\n\nПОСЛЕ\n" + Analyze(context.avatar) +
+                    " • Discord BELKA&STRELKA: " + BSLKOptimizer.Discord + "\nПрофиль лимитов: " + limits.name + " (" + limits.Summary() + ")" +
+                    "\n\nИТОГ\n" + Verdict(after, context) +
+                    "\n\nДО\n" + before + "\n\nПОСЛЕ\n" + after +
+                    "\n\nПРОВЕРКА РЕЗУЛЬТАТА\n" + string.Join("\n", context.checks) +
                     "\n\nИЗМЕНЕНИЯ И ЗАМЕЧАНИЯ\n" + string.Join("\n", context.notes) +
-                    "\n\nКТО ЗАНИМАЕТ ЛИМИТЫ (ПОСЛЕ)\n" + BSLKClubInsights.Format(BSLKClubInsights.Collect(context.avatar));
+                    "\n\nКТО ЗАНИМАЕТ ЛИМИТЫ (ПОСЛЕ)\n" + BSLKClubInsights.Format(BSLKClubInsights.Collect(context.avatar, 8, limits)) +
+                    "\nВРЕМЯ ЭТАПОВ\n" + string.Join("\n", context.timings);
                 File.WriteAllText(context.folder + "/Report.txt", report);
                 AssetDatabase.Refresh();
                 Selection.activeGameObject = context.avatar;
@@ -193,7 +273,7 @@ namespace BSLK.Optimizer
         private static void RemoveUnusedCopies(Context c, string prefabPath)
         {
             var used = new HashSet<string>(AssetDatabase.GetDependencies(prefabPath, true));
-            string[] unused = c.copiedPaths.Where(path => !used.Contains(path) && AssetDatabase.LoadMainAssetAtPath(path) != null).ToArray();
+            string[] unused = c.copiedPaths.Where(path => !used.Contains(path) && !c.keepPaths.Contains(path) && AssetDatabase.LoadMainAssetAtPath(path) != null).ToArray();
             int materials = unused.Count(path => AssetDatabase.GetMainAssetTypeAtPath(path) == typeof(Material));
             var failed = new List<string>();
             if (unused.Length > 0) AssetDatabase.DeleteAssets(unused, failed);
@@ -201,10 +281,51 @@ namespace BSLK.Optimizer
             c.notes.Add("Удалено неиспользуемых копий ассетов: " + (unused.Length - failed.Count) + ", из них материалов " + materials + ".");
         }
 
+        // Progress also goes to a file, throttled, so automation outside the editor UI can follow a long run.
+        internal const string ProgressFile = "Temp/BSLK-Optimizer-progress.txt";
+        private static DateTime lastProgressWrite;
+
         internal static void Progress(string message, float progress)
         {
+            if ((DateTime.UtcNow - lastProgressWrite).TotalSeconds >= 1)
+            {
+                lastProgressWrite = DateTime.UtcNow;
+                try { File.WriteAllText(ProgressFile, DateTime.Now.ToString("HH:mm:ss") + " " + Mathf.RoundToInt(progress * 100) + "% " + message); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
             if (EditorUtility.DisplayCancelableProgressBar("Клубный аватар", message, progress))
                 throw new OperationCanceledException("Операция отменена; незавершённая копия удалена.");
+        }
+
+        // What the user needs first: whether every limit fits, what quality was given up, what to look at.
+        private static string Verdict(string after, Context c)
+        {
+            var lines = new List<string>();
+            string[] over = after.Split('\n').Where(line => line.Contains("ПРЕВЫШЕНИЕ") || line.Contains("ТРЕБУЕТ ИСПРАВЛЕНИЯ")).Select(line => line.Trim()).ToArray();
+            lines.Add(over.Length == 0 ? "Все проверенные лимиты профиля соблюдены." : "НЕ УКЛАДЫВАЕТСЯ В ЛИМИТЫ:\n  " + string.Join("\n  ", over));
+            if (after.Contains("НЕ ПРОВЕРЕНО")) lines.Add("Часть показателей не проверена без VRChat SDK.");
+            lines.Add(c.tradeoffs.Count == 0 ? "Качество ради лимитов не снижалось." : "Ради лимитов:\n  " + string.Join("\n  ", c.tradeoffs));
+            string[] look = c.checks.Where(x => x.StartsWith("ОШИБКА", StringComparison.Ordinal))
+                .Concat(c.checks.Where(x => x.StartsWith("ПРОВЕРЬТЕ", StringComparison.Ordinal))).ToArray();
+            if (look.Length > 0) lines.Add(string.Join("\n", look));
+            return string.Join("\n", lines);
+        }
+
+        // Colliders of the shortest chains (earrings, tassels) are dropped until the count fits; hair and
+        // skirts are touched last. The SDK's count is used when available, scaled onto the estimate.
+        private static void AutoCollisions(Context c)
+        {
+            List<BSLKClubInsights.PhysBoneEntry> entries = BSLKClubInsights.PhysBones(c.avatar);
+            long estimate = entries.Sum(e => e.Checks), target = c.limits.collisions;
+            bool sdk = BSLKClubSdk.TryRead(c.avatar, out BSLKClubSdk.Stats stats, out string _);
+            if (sdk ? stats.collisions <= target : estimate <= target) return;
+            if (sdk && stats.collisions > 0) target = target * estimate / stats.collisions;
+            HashSet<string> keys = BSLKClubInsights.Suggest(entries, target);
+            if (keys.Count == 0) return;
+            StripColliders(c, keys);
+            c.tradeoffs.Add("Отключены коллизии у " + keys.Count + " коротких PhysBone-цепочек ради лимита коллизий: " +
+                string.Join(", ", entries.Where(e => keys.Contains(e.key)).Select(e => e.label).Take(8)) + (keys.Count > 8 ? " …" : "") + ".");
         }
 
         private static string SafeName(string name)
@@ -258,6 +379,8 @@ namespace BSLK.Optimizer
                 if (!visited.Add(asset)) continue;
                 if (asset == null) continue;
                 string livePath = AssetDatabase.GetAssetPath(asset);
+                // Build outputs already saved into the result folder are not copied again.
+                if (!string.IsNullOrEmpty(livePath) && livePath.StartsWith(c.folder + "/", StringComparison.Ordinal)) continue;
                 if (!string.IsNullOrEmpty(livePath))
                 {
                     roots.Add(livePath);
@@ -265,6 +388,15 @@ namespace BSLK.Optimizer
                     // may contain a newly added state/clip that has not been saved yet.
                     if (Copyable(livePath) && !(asset is Texture) && !(asset is Mesh))
                         foreach (Object dependency in References(asset)) liveReferences.Enqueue(dependency);
+                    continue;
+                }
+                // Build plugins may leave their generated controllers in memory. They were made for the copy
+                // alone, so they are saved into the result folder as they are, with their state machines.
+                if (asset is UnityEditor.Animations.AnimatorController generated && c.baked)
+                {
+                    PersistInPlace(c, generated);
+                    foreach (Object owned in c.persisted)
+                        foreach (Object dependency in References(owned)) liveReferences.Enqueue(dependency);
                     continue;
                 }
                 if (asset is RuntimeAnimatorController)
@@ -350,8 +482,33 @@ namespace BSLK.Optimizer
                 }
             }
             foreach (Component component in components) if (component != null) Remap(component, c.copies);
-            foreach (Object copy in c.copies.Values.Distinct())
+            foreach (Object copy in c.copies.Values.Distinct().Concat(c.persisted))
                 if (!(copy is Texture) && !(copy is Mesh)) Remap(copy, c.copies);
+        }
+
+        // A live controller and every live object it owns (layers' state machines, states, transitions,
+        // blend trees, behaviours) become one asset in the result folder.
+        private static void PersistInPlace(Context c, UnityEditor.Animations.AnimatorController controller)
+        {
+            string destination = AssetDatabase.GenerateUniqueAssetPath(c.folder + "/" + SafeName(controller.name) + ".controller");
+            controller.hideFlags = HideFlags.None;
+            AssetDatabase.CreateAsset(controller, destination);
+            c.copiedPaths.Add(destination);
+            c.persisted.Add(controller);
+            var pending = new Queue<Object>(References(controller));
+            var seen = new HashSet<Object>();
+            while (pending.Count > 0)
+            {
+                Object owned = pending.Dequeue();
+                if (owned == null || !seen.Add(owned) || EditorUtility.IsPersistent(owned)) continue;
+                if (!(owned is UnityEditor.Animations.AnimatorStateMachine) && !(owned is UnityEditor.Animations.AnimatorState) &&
+                    !(owned is UnityEditor.Animations.AnimatorTransitionBase) && !(owned is UnityEditor.Animations.BlendTree) &&
+                    !(owned is StateMachineBehaviour) && !(owned is AvatarMask)) continue;
+                owned.hideFlags = HideFlags.HideInHierarchy;
+                AssetDatabase.AddObjectToAsset(owned, destination);
+                c.persisted.Add(owned);
+                foreach (Object reference in References(owned)) pending.Enqueue(reference);
+            }
         }
 
         // Recursive dependencies, but not through scripts, plugin DLLs (SDK classes live there)
@@ -379,7 +536,7 @@ namespace BSLK.Optimizer
         {
             foreach (Component component in c.avatar.GetComponentsInChildren<Component>(true))
                 if (component != null) Remap(component, map);
-            foreach (Object copy in c.copies.Values.Distinct())
+            foreach (Object copy in c.copies.Values.Distinct().Concat(c.persisted))
                 if (copy != null && !(copy is Texture) && !(copy is Mesh)) Remap(copy, map);
         }
 
@@ -662,6 +819,7 @@ namespace BSLK.Optimizer
                 if (protectedTransforms.Contains(t)) { preserved++; continue; }
                 removals.Add(t);
             }
+            RemoveOrphanPhysBones(c, removals);
             // Build-time actions aimed at deleted objects would otherwise be left with missing targets.
             BSLKClubAnimation.RemoveActionsForDeleted(c, new HashSet<GameObject>(removals.Select(t => t.gameObject)));
             foreach (Transform t in removals)
@@ -671,6 +829,76 @@ namespace BSLK.Optimizer
             }
             c.notes.Add("Удалено выключенных объектов: " + removals.Count + "; сохранено зависимостей: " + preserved + ".");
             if (preserved > 0) c.notes.Add("Сохранённые выключенные зависимости требуют просмотра: они могут включать служебные объекты или связанные вещи.");
+        }
+
+        private const string PhysBoneType = "VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone";
+        private const string PhysBoneColliderType = "VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBoneCollider";
+
+        // PhysBones of deleted clothing sit on the shared armature (hair on Head, chains on Hips), so they
+        // survive the deletion and keep simulating and colliding with nothing left to move. Only a chain
+        // that moved a deleted renderer and moves no remaining one is dropped; a chain with a parameter,
+        // with other components on it, or referenced by any other component (constraints, contacts,
+        // VRCFury, the descriptor) is kept.
+        private static void RemoveOrphanPhysBones(Context c, ICollection<Transform> removals)
+        {
+            var removed = new HashSet<Transform>(removals);
+            HashSet<Transform> stays = new HashSet<Transform>(), went = new HashSet<Transform>();
+            foreach (Renderer renderer in c.avatar.GetComponentsInChildren<Renderer>(true))
+            {
+                HashSet<Transform> moved = removed.Contains(renderer.transform) ? went : stays;
+                for (Transform t = renderer.transform; t != null; t = t.parent) moved.Add(t);
+                if (!(renderer is SkinnedMeshRenderer skinned)) continue;
+                if (skinned.rootBone != null) moved.Add(skinned.rootBone);
+                Transform[] bones = skinned.bones;
+                Mesh mesh = skinned.sharedMesh;
+                if (mesh == null) { foreach (Transform bone in bones) if (bone != null) moved.Add(bone); continue; }
+                foreach (BoneWeight1 weight in mesh.GetAllBoneWeights())
+                    if (weight.weight > 0 && weight.boneIndex < bones.Length && bones[weight.boneIndex] != null) moved.Add(bones[weight.boneIndex]);
+            }
+            var referenced = new HashSet<Transform>();
+            var physBones = new List<Component>();
+            foreach (Component component in c.avatar.GetComponentsInChildren<Component>(true))
+            {
+                if (component == null || component is Transform || component is Renderer || removed.Contains(component.transform)) continue;
+                string type = component.GetType().FullName;
+                if (type == PhysBoneType) { physBones.Add(component); continue; }
+                // A collider names its own position; that is not a use of the bone.
+                if (type == PhysBoneColliderType) continue;
+                foreach (Object reference in References(component, path => path == "m_GameObject"))
+                {
+                    Transform t = reference as Transform ?? (reference as GameObject)?.transform ?? (reference as Component)?.transform;
+                    if (t != null) referenced.Add(t);
+                }
+            }
+            int count = 0;
+            long checks = 0;
+            foreach (Component physBone in physBones)
+            {
+                Transform physicsRoot;
+                int colliders;
+                using (var serialized = new SerializedObject(physBone))
+                {
+                    if (!string.IsNullOrEmpty(serialized.FindProperty("parameter")?.stringValue)) continue;
+                    physicsRoot = serialized.FindProperty("rootTransform")?.objectReferenceValue as Transform;
+                    // Missing and repeated entries are not collisions (they are cleaned up later anyway).
+                    var distinct = new HashSet<Object>();
+                    SerializedProperty list = serialized.FindProperty("colliders");
+                    if (list != null && list.isArray)
+                        for (int i = 0; i < list.arraySize; i++)
+                            if (list.GetArrayElementAtIndex(i).objectReferenceValue is Object collider && collider != null) distinct.Add(collider);
+                    colliders = distinct.Count;
+                }
+                if (physicsRoot == null) physicsRoot = physBone.transform;
+                if (!physicsRoot.IsChildOf(c.avatar.transform)) continue;
+                List<Transform> chain = physicsRoot.GetComponentsInChildren<Transform>(true).Where(t => !removed.Contains(t)).ToList();
+                if (!chain.Any(went.Contains) || chain.Any(t => stays.Contains(t) || referenced.Contains(t))) continue;
+                if (chain.Any(t => t.GetComponents<Component>().Any(x => x == null || !(x is Transform) && x.GetType().FullName != PhysBoneType && x.GetType().FullName != PhysBoneColliderType))) continue;
+                c.removedPhysBones.Add(Relative(physBone.transform, c));
+                checks += (long)chain.Count * colliders;
+                Object.DestroyImmediate(physBone);
+                count++;
+            }
+            if (count > 0) c.notes.Add("PhysBone удалённой одежды убрано: " + count + " (оценка коллизий −" + checks + "). Цепочки оставшихся вещей не тронуты.");
         }
 
         // An active PhysBone needs its chain, not every disabled item parented to that chain:
@@ -713,7 +941,9 @@ namespace BSLK.Optimizer
                     bool missing = c.removedPaths.Contains(binding.path);
                     bool visibility = binding.type == typeof(GameObject) && binding.propertyName == "m_IsActive" && c.fixedVisibility.Contains(binding.path);
                     bool rendererState = typeof(Renderer).IsAssignableFrom(binding.type) && binding.propertyName == "m_Enabled" && c.rendererPaths.Contains(binding.path);
-                    if (!missing && !visibility && !rendererState) continue;
+                    bool physBone = binding.type != null && binding.type.FullName == PhysBoneType && c.removedPhysBones.Contains(binding.path) &&
+                        !(c.avatar.transform.Find(binding.path)?.GetComponents<Component>().Any(x => x != null && x.GetType().FullName == PhysBoneType) ?? false);
+                    if (!missing && !visibility && !rendererState && !physBone) continue;
                     AnimationUtility.SetEditorCurve(clip, binding, null);
                     c.modifiedClips.Add(clip);
                     removed++;
@@ -776,7 +1006,7 @@ namespace BSLK.Optimizer
         private static void LimitParticles(Context c)
         {
             ParticleSystem[] systems = c.avatar.GetComponentsInChildren<ParticleSystem>(true);
-            int[] limits = AllocateParticleBudget(systems.Select(s => s.main.maxParticles).ToArray(), ParticleLimit);
+            int[] limits = AllocateParticleBudget(systems.Select(s => s.main.maxParticles).ToArray(), c.limits.particles);
             int changed = 0, curves = 0;
             for (int i = 0; i < systems.Length; i++)
             {
@@ -794,7 +1024,7 @@ namespace BSLK.Optimizer
                         AnimationUtility.SetEditorCurve(clip, binding, null);
                         curves++;
                     }
-            c.notes.Add("Ограничено систем частиц: " + changed + "; удалено анимаций maxParticles: " + curves + ". Общий maxParticles ≤ " + ParticleLimit + ".");
+            c.notes.Add("Ограничено систем частиц: " + changed + "; удалено анимаций maxParticles: " + curves + ". Общий maxParticles ≤ " + c.limits.particles + ".");
         }
 
         private static void CleanPhysBoneLinks(Context c)
@@ -883,9 +1113,35 @@ namespace BSLK.Optimizer
 
         private static string Check(long count, long limit) { return count <= limit ? "OK" : "ПРЕВЫШЕНИЕ"; }
 
-        public static string Analyze(GameObject avatar)
+        // Textures of the materials on the avatar's renderers: what the VRChat SDK counts as texture memory.
+        // Materials that only animations swap in are not part of that number.
+        internal static HashSet<Texture> RendererTextures(GameObject avatar)
+        {
+            var textures = new HashSet<Texture>();
+            foreach (Material material in avatar.GetComponentsInChildren<Renderer>(true).SelectMany(r => r.sharedMaterials).Where(m => m != null && m.shader != null).Distinct())
+            {
+                Shader shader = material.shader;
+                for (int i = 0; i < shader.GetPropertyCount(); i++)
+                {
+                    if (shader.GetPropertyType(i) != ShaderPropertyType.Texture) continue;
+                    Texture texture = material.GetTexture(shader.GetPropertyNameId(i));
+                    if (texture != null) textures.Add(texture);
+                }
+            }
+            return textures;
+        }
+
+        internal static long TextureBudgetBytes(GameObject avatar)
+        {
+            return RendererTextures(avatar).OfType<Texture2D>().Sum(t => BSLKClubTextures.Bytes(t));
+        }
+
+        public static string Analyze(GameObject avatar) { return Analyze(avatar, null); }
+
+        public static string Analyze(GameObject avatar, BSLKClubLimits limits)
         {
             if (avatar == null) return "Аватар не выбран.";
+            if (limits == null) limits = new BSLKClubLimits();
             long triangles = 0, particles = 0;
             int slots = 0, lights = 0, forbidden = 0;
             var warnings = new HashSet<string>();
@@ -913,16 +1169,17 @@ namespace BSLK.Optimizer
                 if (type.IndexOf("VRCFury", StringComparison.OrdinalIgnoreCase) >= 0 || type.IndexOf("ModularAvatar", StringComparison.OrdinalIgnoreCase) >= 0)
                     warnings.Add("Есть сборочные компоненты VRCFury/Modular Avatar: итоговые ресурсы и выбранный образ необходимо проверить после их обработки.");
             }
-            long textureBytes = 0;
+            long textureBytes = 0, animationTextureBytes = 0;
             bool unknownTexture = false;
-            foreach (Texture texture in Textures(avatar))
+            HashSet<Texture> counted = RendererTextures(avatar);
+            foreach (Texture texture in Textures(avatar).Concat(counted).Distinct())
             {
                 if (texture is Texture2D t)
                 {
-                    for (int mip = 0; mip < t.mipmapCount; mip++)
-                        textureBytes += (long)UnityEngine.Experimental.Rendering.GraphicsFormatUtility.ComputeMipmapSize(Math.Max(1, t.width >> mip), Math.Max(1, t.height >> mip), t.graphicsFormat);
+                    if (counted.Contains(t)) textureBytes += BSLKClubTextures.Bytes(t);
+                    else animationTextureBytes += BSLKClubTextures.Bytes(t);
                 }
-                else unknownTexture = true;
+                else if (counted.Contains(texture)) unknownTexture = true;
             }
             foreach (Material material in EditorUtility.CollectDependencies(new Object[] { avatar }).OfType<Material>())
             {
@@ -931,30 +1188,33 @@ namespace BSLK.Optimizer
                 if (material.HasProperty("_TPS_Enabled") && material.GetFloat("_TPS_Enabled") > 0) forbidden++;
             }
             StringBuilder report = new StringBuilder();
-            report.AppendLine("Треугольники: " + triangles + " / " + TriangleLimit + " — " + Check(triangles, TriangleLimit));
-            report.AppendLine("Material Slots: " + slots + " / " + SlotLimit + " — " + Check(slots, SlotLimit));
-            report.AppendLine("Текстуры 2D, оценка GPU: " + (textureBytes / 1048576.0).ToString("F1") + " / 150 MiB — " + (unknownTexture ? "НЕПОЛНЫЙ ПОДСЧЁТ" : Check(textureBytes, TextureLimit)));
-            report.AppendLine("Частицы (сумма maxParticles): " + particles + " / " + ParticleLimit + " — " + Check(particles, ParticleLimit));
+            report.AppendLine("Треугольники: " + triangles + " / " + limits.triangles + " — " + Check(triangles, limits.triangles));
+            report.AppendLine("Material Slots: " + slots + " / " + limits.slots + " — " + Check(slots, limits.slots));
+            report.AppendLine("Текстуры 2D (как в SDK: материалы рендереров): " + (textureBytes / 1048576.0).ToString("F1") + " / " + BSLKClubInsights.Number(limits.textureMiB) + " MiB — " +
+                (unknownTexture ? "НЕПОЛНЫЙ ПОДСЧЁТ" : Check(textureBytes, limits.TextureBytes)));
+            if (animationTextureBytes > 0)
+                report.AppendLine("  ещё " + (animationTextureBytes / 1048576.0).ToString("F1") + " MiB — текстуры материалов, которые включают только анимации (SDK их не считает)");
+            report.AppendLine("Частицы (сумма maxParticles): " + particles + " / " + limits.particles + " — " + Check(particles, limits.particles));
             if (BSLKClubSdk.TryRead(avatar, out BSLKClubSdk.Stats sdk, out string sdkReason))
             {
-                report.AppendLine("PhysBone Collision Checks (SDK): " + sdk.collisions + " / " + CollisionLimit + " — " + Check(sdk.collisions, CollisionLimit));
+                report.AppendLine("PhysBone Collision Checks (SDK): " + sdk.collisions + " / " + limits.collisions + " — " + Check(sdk.collisions, limits.collisions));
                 report.AppendLine("SDK: треугольники " + sdk.triangles + "; слоты " + sdk.slots + "; частицы " + sdk.particles +
                     "; текстуры " + sdk.textureMegabytes.ToString("F2") + " MB; свет " + sdk.lights + ".");
-                if (sdk.collisions > CollisionLimit) warnings.Add("Уберите лишние связи PhysBone–Collider. Плагин не отключает физику одежды вслепую.");
-                if (sdk.triangles > TriangleLimit || sdk.slots > SlotLimit || sdk.particles > ParticleLimit || sdk.textureMegabytes > 150 || sdk.lights > 0)
-                    warnings.Add("По статистике SDK есть превышение правил клуба.");
+                if (sdk.collisions > limits.collisions) warnings.Add("Уберите лишние связи PhysBone–Collider или включите автоматическое отключение коллизий коротких цепочек.");
+                if (sdk.triangles > limits.triangles || sdk.slots > limits.slots || sdk.particles > limits.particles || sdk.textureMegabytes > limits.textureMiB || sdk.lights > 0)
+                    warnings.Add("По статистике SDK есть ПРЕВЫШЕНИЕ лимитов профиля.");
             }
             else
             {
-                report.AppendLine("PhysBone Collision Checks: НЕ ПРОВЕРЕНО / " + CollisionLimit);
+                report.AppendLine("PhysBone Collision Checks: НЕ ПРОВЕРЕНО / " + limits.collisions);
                 warnings.Add(sdkReason);
             }
             report.AppendLine("Lights: " + lights + " / 0 — " + Check(lights, 0));
             report.AppendLine("Распознанные SPS/DPS/TPS: " + forbidden + " — " + (forbidden == 0 ? "не найдены; требуется проверка сборки" : "ТРЕБУЕТ ИСПРАВЛЕНИЯ"));
             report.AppendLine("Это предварительный анализ текущей иерархии, не сертификат соответствия клуба. Платформа: " + EditorUserBuildSettings.activeBuildTarget + ".");
-            if (triangles > TriangleLimit) warnings.Add("Нужно уменьшение геометрии: автоматическая decimation в этом плагине не выполняется.");
-            if (slots > SlotLimit) warnings.Add("Нужно объединение материалов/мешей: несовместимые шейдеры автоматически не объединяются.");
-            if (textureBytes > TextureLimit) warnings.Add("Текстуры превышают бюджет: уменьшите защищённые текстуры или настройте допустимую потерю деталей.");
+            if (triangles > limits.triangles) warnings.Add("Нужно уменьшение геометрии: включите автоупрощение или упростите меши на вкладке «Инструменты».");
+            if (slots > limits.slots) warnings.Add("Нужно объединение материалов/мешей: несовместимые шейдеры автоматически не объединяются.");
+            if (textureBytes > limits.TextureBytes) warnings.Add("Текстуры превышают бюджет: уменьшите защищённые текстуры или настройте допустимую потерю деталей.");
             if (unknownTexture) warnings.Add("Cubemap, RenderTexture или TextureArray не включены в оценку 2D-памяти.");
             foreach (string warning in warnings) report.AppendLine(warning);
             return report.ToString();
@@ -997,28 +1257,29 @@ namespace BSLK.Optimizer
             public long Checks { get { return (long)transforms * colliders; } }
         }
 
-        internal static List<Section> Collect(GameObject avatar, int top = 8)
+        internal static List<Section> Collect(GameObject avatar, int top = 8, BSLKClubLimits limits = null)
         {
             var sections = new List<Section>();
             if (avatar == null) return sections;
+            if (limits == null) limits = new BSLKClubLimits();
             Transform root = avatar.transform;
             Func<Component, string> path = component => component.transform == root ? avatar.name : AnimationUtility.CalculateTransformPath(component.transform, root);
 
-            var triangles = new Section { title = "Треугольники", unit = "", limit = BSLKClubOptimizer.TriangleLimit };
-            var slots = new Section { title = "Material slots", unit = "", limit = BSLKClubOptimizer.SlotLimit };
+            var triangles = new Section { title = "Треугольники", unit = "", limit = limits.triangles };
+            var slots = new Section { title = "Material slots", unit = "", limit = limits.slots };
             foreach (Renderer renderer in avatar.GetComponentsInChildren<Renderer>(true))
             {
                 Mesh mesh = renderer is SkinnedMeshRenderer || renderer is MeshRenderer ? BSLKClubGeometry.MeshOf(renderer) : null;
                 if (mesh != null) triangles.items.Add(new Item { label = path(renderer), value = BSLKClubGeometry.TriangleCount(mesh), target = renderer.gameObject });
                 if (renderer.sharedMaterials.Length > 0) slots.items.Add(new Item { label = path(renderer), value = renderer.sharedMaterials.Length, target = renderer.gameObject });
             }
-            var textures = new Section { title = "Память текстур 2D", unit = " MiB", limit = BSLKClubOptimizer.TextureLimit / 1048576.0 };
-            foreach (Texture2D texture in BSLKClubOptimizer.Textures(avatar).OfType<Texture2D>())
+            var textures = new Section { title = "Память текстур 2D (как в SDK)", unit = " MiB", limit = limits.textureMiB };
+            foreach (Texture2D texture in BSLKClubOptimizer.RendererTextures(avatar).OfType<Texture2D>())
                 textures.items.Add(new Item { label = texture.name + " (" + texture.width + "×" + texture.height + ", " + texture.format + ")", value = BSLKClubTextures.Bytes(texture) / 1048576.0, target = texture });
-            var particles = new Section { title = "Частицы (maxParticles)", unit = "", limit = BSLKClubOptimizer.ParticleLimit };
+            var particles = new Section { title = "Частицы (maxParticles)", unit = "", limit = limits.particles };
             foreach (ParticleSystem system in avatar.GetComponentsInChildren<ParticleSystem>(true))
                 particles.items.Add(new Item { label = path(system), value = system.main.maxParticles, target = system.gameObject });
-            var collisions = new Section { title = "PhysBone-коллизии (оценка: кости × коллайдеры)", unit = "", limit = BSLKClubOptimizer.CollisionLimit };
+            var collisions = new Section { title = "PhysBone-коллизии (оценка: кости × коллайдеры)", unit = "", limit = limits.collisions };
             foreach (PhysBoneEntry entry in PhysBones(avatar))
                 if (entry.Checks > 0) collisions.items.Add(new Item { label = entry.label, value = entry.Checks, target = entry.physBone.gameObject });
 

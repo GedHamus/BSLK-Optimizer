@@ -40,6 +40,9 @@ namespace BSLK.Optimizer
             "Assets/BSLK-Optimizer/Editor/BSLKClubTextures.cs",
             "Assets/BSLK-Optimizer/Editor/BSLKClubSdk.cs",
             "Assets/BSLK-Optimizer/Editor/BSLKClubAnimation.cs",
+            "Assets/BSLK-Optimizer/Editor/BSLKClubGeometry.cs",
+            "Assets/BSLK-Optimizer/Editor/BSLKClubOcclusion.cs",
+            "Assets/BSLK-Optimizer/Editor/BSLKClubAutomation.cs",
             "Assets/BSLK-Optimizer/Editor/BSLKUpdater.cs"
         };
 

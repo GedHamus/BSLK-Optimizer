@@ -25,6 +25,15 @@ namespace BSLK.Optimizer
         // New field name: windows already open keep a serialized "true" under the old name, and must start off too.
         [SerializeField] private bool cutHiddenBody = false;
         [SerializeField] private bool hiddenUnderToggledClothing = true;
+        [SerializeField] private bool textureBudgetOnly = true;
+        [SerializeField] private bool mergeAcrossItems = true;
+        [SerializeField] private bool autoSimplify = true;
+        [SerializeField] private bool autoCollisions = true;
+        [SerializeField] private bool compareViews = true;
+        [SerializeField] private bool replacePrevious = true;
+        [SerializeField] private BSLKClubOptimizer.BakeMode bakeMode = BSLKClubOptimizer.BakeMode.Auto;
+        [SerializeField] private int limitsProfile;
+        [NonSerialized] private BSLKClubLimits customLimits;
         [SerializeField] private SkinnedMeshRenderer hiddenBody;
         [SerializeField] private List<Texture> protectedTextures = new List<Texture>();
         [SerializeField] private List<string> stripColliders = new List<string>();
@@ -44,11 +53,13 @@ namespace BSLK.Optimizer
         private List<BSLKClubInsights.Section> insights;
         private List<BSLKClubInsights.PhysBoneEntry> physBones;
         private List<Renderer> simplified;
-        private List<PlanEntry> autoPlan;
+        private List<BSLKClubAutoSimplify.Entry> autoPlan;
         private string autoPlanNote = "";
         private string hiddenNote = "";
         private string poiyomiNote = "";
         [SerializeField] private int autoBudget = (int)BSLKClubOptimizer.TriangleLimit;
+        private bool showLimitOptions;
+        private bool showAutomationOptions;
         [SerializeField] private bool autoProtectFaceHands = true;
         private bool updating;
         private bool runQueued;
@@ -69,6 +80,17 @@ namespace BSLK.Optimizer
         {
             var window = GetWindow<BSLKOptimizerWindow>("BSLK Optimizer");
             window.minSize = new Vector2(520, 620);
+        }
+
+        // The active limit profile: the club's, or the user's own numbers (kept between sessions).
+        private BSLKClubLimits Limits
+        {
+            get
+            {
+                if (limitsProfile == 0) return new BSLKClubLimits();
+                if (customLimits == null) customLimits = BSLKClubLimits.LoadCustom();
+                return customLimits;
+            }
         }
 
         private void Styles()
@@ -111,7 +133,9 @@ namespace BSLK.Optimizer
             EditorGUI.DrawRect(new Rect(area.x + area.width / 2, area.yMax - 3, area.width / 2, 3), Blue);
             GUI.Label(new Rect(area.x + 14, area.y + 12, area.width - 28, 28), "BSLK Optimizer", title);
             GUI.Label(new Rect(area.x + 15, area.y + 38, area.width - 28, 18), "Клубная версия аватара • BELKA&STRELKA • v" + BSLKOptimizer.Version, subtitle);
-            string[] limits = { "500K треуг.", "50 слотов", "150 MiB", "2000 частиц", "1500 коллизий", "без SPS/DPS/света" };
+            BSLKClubLimits active = Limits;
+            string[] limits = { (active.triangles % 1000 == 0 ? active.triangles / 1000 + "K" : active.triangles.ToString()) + " треуг.", active.slots + " слотов",
+                BSLKClubInsights.Number(active.textureMiB) + " MiB", active.particles + " частиц", active.collisions + " коллизий", "без SPS/DPS/света" };
             float x = area.x + 15;
             for (int i = 0; i < limits.Length; i++)
             {
@@ -177,9 +201,47 @@ namespace BSLK.Optimizer
             EndCard();
 
             BeginCard("2. Что сделать", Blue);
+            showLimitOptions = EditorGUILayout.Foldout(showLimitOptions, "Лимиты: " + Limits.name + " — " + Limits.Summary(), true);
+            if (showLimitOptions)
+            {
+                EditorGUI.indentLevel++;
+                limitsProfile = EditorGUILayout.Popup("Профиль", limitsProfile, new[] { "BELKA&STRELKA", "Свой профиль" });
+                if (limitsProfile == 1)
+                {
+                    BSLKClubLimits own = Limits;
+                    EditorGUI.BeginChangeCheck();
+                    own.name = EditorGUILayout.TextField("Название", own.name);
+                    own.triangles = EditorGUILayout.LongField("Треугольники", own.triangles);
+                    own.slots = EditorGUILayout.IntField("Material slots", own.slots);
+                    own.textureMiB = EditorGUILayout.FloatField("Текстуры, MiB", own.textureMiB);
+                    own.particles = EditorGUILayout.IntField("Частицы", own.particles);
+                    own.collisions = EditorGUILayout.IntField("PhysBone-коллизии", own.collisions);
+                    if (EditorGUI.EndChangeCheck()) BSLKClubLimits.SaveCustom(own);
+                }
+                EditorGUI.indentLevel--;
+            }
             singleOutfit = EditorGUILayout.ToggleLeft("Один образ: удалить выключенное и закрепить одежду", singleOutfit);
-            optimizeTextures = EditorGUILayout.ToggleLeft("Адаптивно уменьшать текстуры, даже ниже 150 MiB", optimizeTextures);
-            limitParticles = EditorGUILayout.ToggleLeft("Распределить общий бюджет 2000 частиц", limitParticles);
+            optimizeTextures = EditorGUILayout.ToggleLeft("Сжимать текстуры без видимых потерь", optimizeTextures);
+            using (new EditorGUI.DisabledScope(!optimizeTextures))
+            {
+                EditorGUI.indentLevel++;
+                textureBudgetOnly = EditorGUILayout.Popup("Уменьшать разрешение", textureBudgetOnly ? 0 : 1, new[] { "только если превышен лимит", "всегда, пока не видно разницы" }) == 0;
+                EditorGUI.indentLevel--;
+            }
+            limitParticles = EditorGUILayout.ToggleLeft("Распределить общий бюджет частиц", limitParticles);
+            autoSimplify = EditorGUILayout.ToggleLeft("Если треугольников больше лимита — упростить самые плотные меши", autoSimplify);
+            autoCollisions = EditorGUILayout.ToggleLeft("Если PhysBone-коллизий больше лимита — отключить их у самых коротких цепочек", autoCollisions);
+            showAutomationOptions = EditorGUILayout.Foldout(showAutomationOptions, "Сборка, проверка и прошлые версии", true);
+            if (showAutomationOptions)
+            {
+                EditorGUI.indentLevel++;
+                bakeMode = (BSLKClubOptimizer.BakeMode)EditorGUILayout.Popup("Build-плагины до оптимизации", (int)bakeMode,
+                    new[] { "Авто (если есть Modular Avatar/NDMF)", "Всегда", "Никогда" });
+                GUILayout.Label("Build-плагины запускаются на копии, как при загрузке. VRCFury при этом сохраняет несохранённые изменения ассетов проекта.", small);
+                compareViews = EditorGUILayout.ToggleLeft("Сравнить внешний вид с исходником (Compare.png)", compareViews);
+                replacePrevious = EditorGUILayout.ToggleLeft("Заменять прошлую клубную версию этого аватара (старая — в корзину)", replacePrevious);
+                EditorGUI.indentLevel--;
+            }
             showGeometryOptions = EditorGUILayout.Foldout(showGeometryOptions, "Меши, материалы и blend shapes", true);
             if (showGeometryOptions)
             {
@@ -187,10 +249,12 @@ namespace BSLK.Optimizer
                 mergeTextures = EditorGUILayout.ToggleLeft("Объединять одинаковые по содержимому текстуры", mergeTextures);
                 mergeMaterials = EditorGUILayout.ToggleLeft("Объединять одинаковые материалы и их слоты", mergeMaterials);
                 mergeMeshes = EditorGUILayout.ToggleLeft("Объединять меши одной вещи в один рендерер", mergeMeshes);
+                using (new EditorGUI.DisabledScope(!mergeMeshes))
+                    mergeAcrossItems = EditorGUILayout.ToggleLeft("Объединять и меши разных вещей (всегда видимые, непрозрачные)", mergeAcrossItems);
                 removeUnusedShapesAndBones = EditorGUILayout.ToggleLeft("Удалять неиспользуемые blend shapes и привязки костей", removeUnusedShapesAndBones);
                 using (new EditorGUI.DisabledScope(!removeUnusedShapesAndBones))
                     keepMmdShapes = EditorGUILayout.ToggleLeft("Сохранять MMD-ключи лица", keepMmdShapes);
-                cutHiddenBody = EditorGUILayout.ToggleLeft("Вырезать тело под одеждой, если после удаления выключенного всё ещё больше 500K", cutHiddenBody);
+                cutHiddenBody = EditorGUILayout.ToggleLeft("Вырезать тело под одеждой, если после удаления выключенного всё ещё больше лимита", cutHiddenBody);
                 using (new EditorGUI.DisabledScope(!cutHiddenBody))
                     hiddenUnderToggledClothing = EditorGUILayout.ToggleLeft(ToggledCoverLabel, hiddenUnderToggledClothing);
                 GUILayout.Label("Лицо, visemes, всё, на что ссылаются компоненты (VRCFury и др.), рендереры с анимацией материалов или включения и объекты под вложенными Animator не объединяются.", small);
@@ -227,8 +291,8 @@ namespace BSLK.Optimizer
                 if (ColoredButton("Создать клубную версию", Orange) && !runQueued) { runQueued = true; EditorApplication.delayCall += Run; }
                 if (GUILayout.Button("Проверить лимиты без изменений", GUILayout.Height(26)))
                 {
-                    report = BSLKClubOptimizer.Analyze(avatar);
-                    insights = BSLKClubInsights.Collect(avatar);
+                    report = BSLKClubOptimizer.Analyze(avatar, Limits);
+                    insights = BSLKClubInsights.Collect(avatar, 8, Limits);
                     tab = 1;
                 }
             }
@@ -333,10 +397,10 @@ namespace BSLK.Optimizer
             if (physBones == null) { EndCard(); return; }
             List<BSLKClubInsights.PhysBoneEntry> colliding = physBones.Where(e => e.Checks > 0).OrderByDescending(e => e.Checks).ToList();
             long total = colliding.Sum(e => e.Checks), kept = colliding.Where(e => !stripColliders.Contains(e.key)).Sum(e => e.Checks);
-            Bar(kept, BSLKClubOptimizer.CollisionLimit, "Оценка: " + total + " → " + kept + " / " + BSLKClubOptimizer.CollisionLimit);
+            Bar(kept, Limits.collisions, "Оценка: " + total + " → " + kept + " / " + Limits.collisions);
             GUILayout.Label("Отмеченным цепочкам коллизии отключаются только в клубной копии. Точное значение даёт статистика SDK в отчёте.", small);
             EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("Предложить автоматически")) { stripColliders.Clear(); stripColliders.AddRange(BSLKClubInsights.Suggest(physBones, BSLKClubOptimizer.CollisionLimit)); }
+            if (GUILayout.Button("Предложить автоматически")) { stripColliders.Clear(); stripColliders.AddRange(BSLKClubInsights.Suggest(physBones, Limits.collisions)); }
             if (GUILayout.Button("Снять все")) stripColliders.Clear();
             EditorGUILayout.EndHorizontal();
             foreach (BSLKClubInsights.PhysBoneEntry entry in colliding)
@@ -426,7 +490,7 @@ namespace BSLK.Optimizer
 
         // ---- Actions
 
-        private const string OriginalMarker = "bslk-original:";
+        private const string OriginalMarker = BSLKClubAutoSimplify.OriginalMarker;
 
         private static Mesh OriginalOf(Mesh mesh)
         {
@@ -593,17 +657,11 @@ namespace BSLK.Optimizer
             }
             Undo.CollapseUndoOperations(group);
             simplified = null;
-            insights = BSLKClubInsights.Collect(target);
+            insights = BSLKClubInsights.Collect(target, 8, Limits);
             Repaint();
         }
 
         // ---- Automatic simplification toward the triangle limit
-
-        internal sealed class PlanEntry
-        {
-            public Renderer renderer;
-            public int triangles, planned;
-        }
 
         // The club copy of the avatar chosen on the first tab; after choosing another avatar, that avatar
         // itself, never the copy left over from an earlier one.
@@ -626,7 +684,7 @@ namespace BSLK.Optimizer
             if (autoPlan != null)
             {
                 GUILayout.Label(autoPlanNote, wrap);
-                foreach (PlanEntry entry in autoPlan)
+                foreach (BSLKClubAutoSimplify.Entry entry in autoPlan)
                 {
                     if (entry.renderer == null) continue;
                     EditorGUILayout.BeginHorizontal();
@@ -642,38 +700,10 @@ namespace BSLK.Optimizer
             EndCard();
         }
 
-        // Every eligible mesh gives up the same share of its triangles; tiny meshes and the face mesh
-        // used for visemes are left alone. Each mesh keeps at least a quarter of its triangles.
-        private List<PlanEntry> Plan(GameObject target, int budget, out string note)
+        // Densest meshes first (many triangles on a small surface); the face mesh and tiny meshes stay.
+        private List<BSLKClubAutoSimplify.Entry> Plan(GameObject target, int budget, out string note)
         {
-            var renderers = target.GetComponentsInChildren<Renderer>(true)
-                .Where(r => BSLKClubGeometry.ActiveInAvatar(r.gameObject, target.transform) && (r is SkinnedMeshRenderer || r is MeshRenderer) && BSLKClubGeometry.MeshOf(r) != null).ToList();
-            long total = renderers.Sum(r => (long)BSLKClubGeometry.TriangleCount(OriginalOf(BSLKClubGeometry.MeshOf(r)) ?? BSLKClubGeometry.MeshOf(r)));
-            var face = new HashSet<Renderer>();
-            Component descriptor = target.GetComponents<Component>().FirstOrDefault(x => x != null && x.GetType().Name == "VRCAvatarDescriptor");
-            if (descriptor != null)
-                using (var serialized = new SerializedObject(descriptor))
-                    foreach (string property in new[] { "VisemeSkinnedMesh", "customEyeLookSettings.eyelidsSkinnedMesh" })
-                        if (serialized.FindProperty(property)?.objectReferenceValue is Renderer renderer) face.Add(renderer);
-            // Meshes under 0.5% of the avatar (at least 100 triangles) give too little to be worth the risk.
-            long minimum = Math.Max(100, total / 200);
-            var eligible = renderers.Where(r => !face.Contains(r) && BSLKClubGeometry.TriangleCount(OriginalOf(BSLKClubGeometry.MeshOf(r)) ?? BSLKClubGeometry.MeshOf(r)) >= minimum).ToList();
-            long eligibleTotal = eligible.Sum(r => (long)BSLKClubGeometry.TriangleCount(OriginalOf(BSLKClubGeometry.MeshOf(r)) ?? BSLKClubGeometry.MeshOf(r)));
-            long excess = total - budget;
-            var plan = new List<PlanEntry>();
-            if (excess <= 0) { note = "Сейчас " + total + " треугольников — уже в пределах цели " + budget + "."; return plan; }
-            if (eligibleTotal == 0) { note = "Нет мешей, которые можно упростить (лицо и мелкие меши не трогаются)."; return plan; }
-            float keep = Mathf.Max(0.25f, 1f - (float)excess / eligibleTotal);
-            foreach (Renderer renderer in eligible.OrderByDescending(r => BSLKClubGeometry.TriangleCount(BSLKClubGeometry.MeshOf(r))))
-            {
-                int triangles = BSLKClubGeometry.TriangleCount(OriginalOf(BSLKClubGeometry.MeshOf(renderer)) ?? BSLKClubGeometry.MeshOf(renderer));
-                plan.Add(new PlanEntry { renderer = renderer, triangles = triangles, planned = Mathf.RoundToInt(triangles * keep) });
-            }
-            long after = total - eligibleTotal + plan.Sum(e => (long)e.planned);
-            note = "Сейчас " + total + ", цель " + budget + ". Оставить ~" + Mathf.RoundToInt(keep * 100) + "% треугольников у " + plan.Count + " мешей → ~" + after + "." +
-                (after > budget ? " Даже так цель не достигается: остальное — лицо, мелкие меши и защищённые участки." : "") +
-                " Края, швы UV" + (simplifyLockShapes ? ", участки, которые blend shapes двигают по-разному" : "") + (autoProtectFaceHands ? ", лицо и кисти" : "") + " не упрощаются, поэтому итог может быть выше плана.";
-            return plan;
+            return BSLKClubAutoSimplify.Plan(target, budget, false, r => OriginalOf(BSLKClubGeometry.MeshOf(r)) ?? BSLKClubGeometry.MeshOf(r), out note);
         }
 
         private void ApplyPlan()
@@ -685,10 +715,10 @@ namespace BSLK.Optimizer
             {
                 for (int i = 0; i < autoPlan.Count; i++)
                 {
-                    PlanEntry entry = autoPlan[i];
+                    BSLKClubAutoSimplify.Entry entry = autoPlan[i];
                     if (entry.renderer == null || entry.triangles == 0) continue;
                     EditorUtility.DisplayProgressBar("BSLK Optimizer", "Упрощение " + entry.renderer.name, (float)i / autoPlan.Count);
-                    SimplifyRenderer(entry.renderer, (float)entry.planned / entry.triangles, autoProtectFaceHands ? ProtectedBones(entry.renderer) : null);
+                    SimplifyRenderer(entry.renderer, (float)entry.planned / entry.triangles, autoProtectFaceHands ? BSLKClubAutoSimplify.ProtectedBones(entry.renderer) : null);
                     PersistToResult(entry.renderer);
                 }
             }
@@ -702,33 +732,8 @@ namespace BSLK.Optimizer
             long total = target.GetComponentsInChildren<Renderer>(true).Where(r => BSLKClubGeometry.ActiveInAvatar(r.gameObject, target.transform) && BSLKClubGeometry.MeshOf(r) != null)
                 .Sum(r => (long)BSLKClubGeometry.TriangleCount(BSLKClubGeometry.MeshOf(r)));
             autoPlanNote = "Применено. Теперь треугольников: " + total + " / " + autoBudget + "." + (target == lastResult ? " Изменения сохранены в Club.prefab." : "");
-            insights = BSLKClubInsights.Collect(target);
+            insights = BSLKClubInsights.Collect(target, 8, Limits);
             Repaint();
-        }
-
-        // Head, neck, jaw, eyes and all hand/finger bones of a humanoid rig, plus everything under the head.
-        private static HashSet<int> ProtectedBones(Renderer renderer)
-        {
-            var result = new HashSet<int>();
-            var skinned = renderer as SkinnedMeshRenderer;
-            Animator animator = renderer.GetComponentInParent<Animator>();
-            if (skinned == null || animator == null || !animator.isHuman) return result;
-            var protectedTransforms = new HashSet<Transform>();
-            foreach (HumanBodyBones bone in Enum.GetValues(typeof(HumanBodyBones)))
-            {
-                if (bone == HumanBodyBones.LastBone) continue;
-                string name = bone.ToString();
-                if (bone != HumanBodyBones.Head && bone != HumanBodyBones.Neck && bone != HumanBodyBones.Jaw && !name.Contains("Eye") && !name.Contains("Hand") &&
-                    !name.Contains("Thumb") && !name.Contains("Index") && !name.Contains("Middle") && !name.Contains("Ring") && !name.Contains("Little")) continue;
-                Transform transform = animator.GetBoneTransform(bone);
-                if (transform == null) continue;
-                protectedTransforms.Add(transform);
-                if (bone == HumanBodyBones.Head || bone == HumanBodyBones.LeftHand || bone == HumanBodyBones.RightHand)
-                    foreach (Transform child in transform.GetComponentsInChildren<Transform>(true)) protectedTransforms.Add(child);
-            }
-            Transform[] bones = skinned.bones;
-            for (int i = 0; i < bones.Length; i++) if (bones[i] != null && protectedTransforms.Contains(bones[i])) result.Add(i);
-            return result;
         }
 
         // Simplified meshes of non-generated objects live next to the club results, never beside the source.
@@ -763,7 +768,7 @@ namespace BSLK.Optimizer
             ResultFolder();
             PersistToResult(simplifyTarget);
             report += "\n\nУпрощение: " + simplifyTarget.name + " — " + BSLKClubGeometry.TriangleCount(BSLKClubGeometry.MeshOf(simplifyTarget)) + " треугольников сохранено в " + prefab + ".";
-            insights = BSLKClubInsights.Collect(lastResult);
+            insights = BSLKClubInsights.Collect(lastResult, 8, Limits);
         }
 
         // A mesh change on the club copy also goes into its Club.prefab: only the changed mesh holder is
@@ -783,7 +788,7 @@ namespace BSLK.Optimizer
             GameObject target = AutoTarget;
             if (target == null) return;
             report += "\n\nПРОВЕРКА ПОСЛЕ СБОРКИ (" + target.name + ")\n" +
-                (BSLKClubSdk.TryAnalyzeBuilt(target, out string built, out string reason) ? built : "НЕ ПРОВЕРЕНО: " + reason);
+                (BSLKClubSdk.TryAnalyzeBuilt(target, out string built, out string reason, Limits) ? built : "НЕ ПРОВЕРЕНО: " + reason);
             EditorUtility.ClearProgressBar();
             tab = 1;
             Repaint();
@@ -804,7 +809,9 @@ namespace BSLK.Optimizer
                 singleOutfit = singleOutfit, optimizeTextures = optimizeTextures,
                 limitParticles = limitParticles, minimumTextureSize = minimumTextureSize, textureError = textureError,
                 mergeTextures = mergeTextures, mergeMaterials = mergeMaterials, mergeMeshes = mergeMeshes,
-                removeUnusedShapesAndBones = removeUnusedShapesAndBones, keepMmdShapes = keepMmdShapes, removeHiddenBody = cutHiddenBody, hiddenUnderToggledClothing = hiddenUnderToggledClothing
+                removeUnusedShapesAndBones = removeUnusedShapesAndBones, keepMmdShapes = keepMmdShapes, removeHiddenBody = cutHiddenBody, hiddenUnderToggledClothing = hiddenUnderToggledClothing,
+                textureBudgetOnly = textureBudgetOnly, mergeAcrossItems = mergeAcrossItems, autoSimplify = autoSimplify, autoCollisions = autoCollisions,
+                compareViews = compareViews, replacePrevious = replacePrevious, bake = bakeMode, limits = Limits.Clone()
             };
             foreach (Texture texture in protectedTextures) if (texture != null) options.protectedTextures.Add(texture);
             options.stripColliders.UnionWith(stripColliders);
@@ -814,7 +821,7 @@ namespace BSLK.Optimizer
                 lastSource = avatar;
                 lastResult = result.avatar;
                 report = result.report;
-                insights = BSLKClubInsights.Collect(lastResult);
+                insights = BSLKClubInsights.Collect(lastResult, 8, Limits);
                 simplifyTarget = null; simplifyOriginal = null; simplifyResult = null;
                 lastResult.SetActive(false);
                 tab = 1;
